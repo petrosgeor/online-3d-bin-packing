@@ -204,7 +204,7 @@ class BinPackingEnv:
         self._boxes, self._count = boxes, count
         self._sequences = sequences
         self._window, self._pointer = window, pointer
-        self._refresh_candidates_and_done()
+        self._compute_legal_actions()
         self._started = True
         return self.observation
 
@@ -222,58 +222,34 @@ class BinPackingEnv:
         (``RuntimeError``). Every action is checked against the validity mask
         before anything changes (``ValueError``). Nothing resets automatically.
 
+        For one bin with state ``s`` (its boxes and visible items), a step is:
+
+        1. The action ``a = (item, box)``: the candidate index names one row of
+           the legal actions of ``s``, which hold the landed box already.
+        2. ``(x, reward) = place(s, a)``: the afterstate ``x`` has the new box
+           and the k - 1 items that stay visible.
+        3. ``w``: the next item of the bin's sequence.
+        4. ``s' = arrive(x, w)``: the new item takes the last visible slot.
+        5. The legal actions of ``s'``, which also say whether the bin is done.
+
         Returns:
             The observation, reward and done flags for all B bins. ``reward[b]``
             is the placed volume over X * Y * Z, and 0 for bins that were not
             stepped.
         """
         self._require_started()
-        B, C = self.batch_size, self.num_candidates
+        bins_indices, actions = self._checked_request(actions, bins_indices)
         m, max_items = self.selection_window, self.max_items
 
-        # The bins to step: all of them, or the checked list.
-        if bins_indices is None:
-            bins_indices = torch.arange(B, device=self.device)
-        else:
-            bins_indices = self._checked_bins_indices(bins_indices)
-        n = len(bins_indices)
-        listed_done = self._done[bins_indices]
-        if listed_done.any():
-            bins = bins_indices[listed_done].tolist()
-            raise RuntimeError(f"bins {bins} are done; call reset(done) before step")
-
-        # Validate every action before changing any state: first that the
-        # index is in range, then that the bin's mask allows the candidate.
-        if not _is_integer(actions.dtype) or actions.shape != (n,):
-            raise TypeError(
-                f"actions must be an integer tensor of shape ({n},), "
-                f"got {actions.dtype} of shape {tuple(actions.shape)}"
-            )
-        actions = actions.to(self.device, torch.int64)
-        in_range = (actions >= 0) & (actions < C)
-        if not in_range.all():
-            bins = bins_indices[~in_range].tolist()
-            raise ValueError(f"action out of range for bins {bins}: not in 0..{C - 1}")
-        # An invalid index raises: the policy must choose among the valid
-        # candidates, which every observation marks before the policy acts.
-        # A penalty mode is a possible alternative: accept any index and give
-        # a negative reward for an invalid one. It is not implemented. Its open
-        # point is what happens to the bin after an invalid choice: the state
-        # stays unchanged, or the episode ends.
-        allowed = self._valid[bins_indices, actions]
-        if not allowed.all():
-            bins = bins_indices[~allowed].tolist()
-            raise ValueError(
-                f"candidate is not valid for bins {bins} (see Observation.valid)"
-            )
-
-        # The chosen candidate of each listed bin: which visible item it
-        # places, and the box it adds, already landed by the last refresh.
+        # 1. The action a = (item, box) of each listed bin. The box is a row of
+        # the candidates that _compute_legal_actions stored for this state, at
+        # the end of the last step or reset: it is landed already, and it is
+        # the box that the observation showed for this index.
         item_index, _, _, _ = candidate_parts_from_index(actions, m, max_items)
-        landed = self._candidates[bins_indices, actions]  # (n, 6)
+        landed: Float32[Tensor, "n 6"] = self._candidates[bins_indices, actions]
 
-        # Place it. This is the deterministic part of the step: the new box
-        # list, the k - 1 items still visible, the reward.
+        # 2. (x, reward) = place(s, a): the new box list, the k - 1 items still
+        # visible, the reward. Deterministic.
         stepped_boxes, stepped_count, kept, stepped_reward = place_boxes(
             self._boxes[bins_indices],
             self._count[bins_indices],
@@ -283,32 +259,29 @@ class BinPackingEnv:
             self.bin_size,
         )
 
-        # The arriving item: the next unread item of each listed bin's
-        # sequence, or a zero row once the sequence has run out.
-        stepped_pointer = self._pointer[bins_indices]
-        has_next = (stepped_pointer < max_items).view(n, 1)
-        arriving = self._sequences[
-            bins_indices, stepped_pointer.clamp(max=max_items - 1)
-        ]
-        arriving = torch.where(has_next, arriving, torch.zeros_like(arriving))
+        # 3. w: the next unread item of each listed bin's sequence.
+        arriving, stepped_pointer = self._next_items(bins_indices)
 
-        # Put the arriving item in the window's last slot.
-        stepped_window = append_item(kept, arriving)
+        # 4. s' = arrive(x, w): the arriving item takes the window's last slot.
+        stepped_window: Float32[Tensor, "n k 3"] = append_item(kept, arriving)
 
-        # Commit: copy the state, overwrite the listed bins' rows, and
-        # recompute candidates, masks and done flags. The reward gets one entry
-        # per bin, zero for the bins that were not stepped.
+        # Commit s' for the listed bins; the other bins keep their state. The
+        # reward gets one entry per bin, zero for the bins that were not stepped.
         boxes, count = self._boxes.clone(), self._count.clone()
         window, pointer = self._window.clone(), self._pointer.clone()
         boxes[bins_indices] = stepped_boxes
         count[bins_indices] = stepped_count
         window[bins_indices] = stepped_window
-        pointer[bins_indices] = stepped_pointer + 1
-        reward = torch.zeros(B, dtype=torch.float32, device=self.device)
+        pointer[bins_indices] = stepped_pointer
+        reward: Float32[Tensor, " B"] = torch.zeros(
+            self.batch_size, dtype=torch.float32, device=self.device
+        )
         reward[bins_indices] = stepped_reward
         self._boxes, self._count = boxes, count
         self._window, self._pointer = window, pointer
-        self._refresh_candidates_and_done()
+
+        # 5. The legal actions of s', and the done flags.
+        self._compute_legal_actions()
         return self.observation, reward, self._done
 
     # --- read-only state -----------------------------------------------------
@@ -360,6 +333,70 @@ class BinPackingEnv:
     def _require_started(self) -> None:
         if not self._started:
             raise RuntimeError("call reset() before using the environment")
+
+    def _checked_request(
+        self,
+        actions: Int[Tensor, " n"],
+        bins_indices: Int[Tensor, " n"] | None,
+    ) -> tuple[Int64[Tensor, " n"], Int64[Tensor, " n"]]:
+        """Check a step request and return ``(bins_indices, actions)`` on the device.
+
+        Nothing changes when a check fails. The checks, in order: the listed
+        bins are well formed and not done, the actions are integers of the
+        right shape and in range, and each bin's mask allows its action.
+        """
+        B, C = self.batch_size, self.num_candidates
+
+        # The bins to step: all of them, or the checked list.
+        if bins_indices is None:
+            bins_indices = torch.arange(B, device=self.device)
+        else:
+            bins_indices = self._checked_bins_indices(bins_indices)
+        n = len(bins_indices)
+        listed_done = self._done[bins_indices]
+        if listed_done.any():
+            bins = bins_indices[listed_done].tolist()
+            raise RuntimeError(f"bins {bins} are done; call reset(done) before step")
+
+        # First that the index is in range, then that the bin's mask allows it.
+        if not _is_integer(actions.dtype) or actions.shape != (n,):
+            raise TypeError(
+                f"actions must be an integer tensor of shape ({n},), "
+                f"got {actions.dtype} of shape {tuple(actions.shape)}"
+            )
+        actions = actions.to(self.device, torch.int64)
+        in_range = (actions >= 0) & (actions < C)
+        if not in_range.all():
+            bins = bins_indices[~in_range].tolist()
+            raise ValueError(f"action out of range for bins {bins}: not in 0..{C - 1}")
+        # An invalid index raises: the policy must choose among the valid
+        # candidates, which every observation marks before the policy acts.
+        # A penalty mode is a possible alternative: accept any index and give
+        # a negative reward for an invalid one. It is not implemented. Its open
+        # point is what happens to the bin after an invalid choice: the state
+        # stays unchanged, or the episode ends.
+        allowed = self._valid[bins_indices, actions]
+        if not allowed.all():
+            bins = bins_indices[~allowed].tolist()
+            raise ValueError(
+                f"candidate is not valid for bins {bins} (see Observation.valid)"
+            )
+        return bins_indices, actions
+
+    def _next_items(
+        self, bins_indices: Int64[Tensor, " n"]
+    ) -> tuple[Float32[Tensor, "n 3"], Int64[Tensor, " n"]]:
+        """The item that arrives in each listed bin, and the bin's advanced pointer.
+
+        The item is the next unread one of the bin's sequence, or a zero row
+        ("no item") once the sequence has run out. Nothing is stored here.
+        """
+        n, max_items = len(bins_indices), self.max_items
+        pointer = self._pointer[bins_indices]
+        has_next = (pointer < max_items).view(n, 1)
+        arriving = self._sequences[bins_indices, pointer.clamp(max=max_items - 1)]
+        arriving = torch.where(has_next, arriving, torch.zeros_like(arriving))
+        return arriving, pointer + 1
 
     def _checked_bins_indices(
         self, bins_indices: Int[Tensor, " n"]
@@ -425,8 +462,16 @@ class BinPackingEnv:
             )
         return snapped
 
-    def _refresh_candidates_and_done(self) -> None:
-        """Recompute every bin's candidates, validity mask and done flag."""
+    def _compute_legal_actions(self) -> None:
+        """Store the legal actions of every bin's current state, and its done flag.
+
+        ``landed_candidates`` builds them in four stages: corner points,
+        footprints, landing, legality. The result is part of the observation,
+        so the policy sees the landed box of every legal action before it
+        chooses, and the next ``step`` reads the chosen box from it.
+
+        A bin is done when it has no legal action.
+        """
         self._candidates, self._valid = landed_candidates(
             self._boxes,
             self._count,

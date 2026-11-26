@@ -3,13 +3,23 @@
 A box is six numbers, its low and high corner: ``(x_lo, y_lo, z_lo, x_hi, y_hi,
 z_hi)``, in metres. All coordinates live on a lattice of pitch ``tolerance``, and
 two coordinates are compared with a margin of half a pitch.
+
+The candidates of a bin are built in four stages, one function each:
+
+1. ``corner_points``: the points where a new box may be attached.
+2. ``candidate_footprints``: the top-view rectangle that each item gets at each
+   point, for each of its four corners.
+3. ``landing_heights``: the height at which each footprint comes to rest.
+4. ``legal_candidates``: the landed boxes, and which of them are legal.
+
+``landed_candidates`` runs the four stages in this order.
 """
 
 import torch
-from jaxtyping import Bool, Float32, Int64
+from jaxtyping import Bool, Float32, Int64, Shaped
 from torch import Tensor
 
-from binpack3d.indexing import candidate_count
+from binpack3d.indexing import NUM_CORNERS, candidate_count
 
 
 def snap_to_lattice(
@@ -94,6 +104,167 @@ def corner_points(
     return points, live
 
 
+def _flatten_table(
+    values: Shaped[Tensor, "B _ _ _ _ *rest"], m: int, num_sources: int
+) -> Shaped[Tensor, "B C *rest"]:
+    """Spread a quantity over the candidate table and flatten the table.
+
+    After the batch axis, ``values`` has the four table axes ``(item, source,
+    source_corner, box_corner)``, each of full size or of size 1, and then any
+    other axes. The four axes are flattened row-major, so entry ``c`` of the
+    result belongs to the candidate with flat index ``c``. This is the only
+    place where the table becomes a list; the index arithmetic itself lives in
+    ``binpack3d.indexing``.
+    """
+    B = values.shape[0]
+    rest = values.shape[5:]
+    C = candidate_count(m, num_sources - 1)
+    table = (B, m, num_sources, NUM_CORNERS, NUM_CORNERS)
+    return values.expand(*table, *rest).reshape(B, C, *rest)
+
+
+def candidate_footprints(
+    points: Float32[Tensor, "B num_sources 4 2"],
+    items: Float32[Tensor, "B m 3"],
+    tolerance: float,
+) -> tuple[
+    Float32[Tensor, "B 16*m*num_sources 2"], Float32[Tensor, "B 16*m*num_sources 2"]
+]:
+    """The top-view rectangle of every candidate: its low and its high xy corner.
+
+    Candidate ``(item, source, source_corner, box_corner)`` puts corner
+    ``box_corner`` of the item on the point of ``(source, source_corner)``.
+    Corner ``k = b1 + 2 * b2`` of the item is its high-x side when ``b1 = 1``
+    and its high-y side when ``b2 = 1``, so the item extends to the low side of
+    the point on every axis whose bit is 1.
+
+    Nothing is checked here: a footprint may lie outside the floor, and its
+    point may not be live. ``legal_candidates`` decides that.
+    """
+    m, num_sources = items.shape[1], points.shape[1]
+
+    # Which side of the new box sits on the point, per box corner k.
+    high_side: Float32[Tensor, "4 2"] = points.new_tensor(
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    )
+
+    # Axes: (B, item, source, source_corner, box_corner, xy).
+    point = points[:, None, :, :, None, :]  # (B, 1, num_sources, 4, 1, 2)
+    size_xy = items[:, :, None, None, None, :2]  # (B, m, 1, 1, 1, 2)
+    low_xy: Float32[Tensor, "B m num_sources 4 4 2"] = snap_to_lattice(
+        point - high_side * size_xy, tolerance
+    )
+    high_xy: Float32[Tensor, "B m num_sources 4 4 2"] = snap_to_lattice(
+        low_xy + size_xy, tolerance
+    )
+    return (
+        _flatten_table(low_xy, m, num_sources),
+        _flatten_table(high_xy, m, num_sources),
+    )
+
+
+def landing_heights(
+    low_xy: Float32[Tensor, "B C 2"],
+    high_xy: Float32[Tensor, "B C 2"],
+    boxes: Float32[Tensor, "B max_items 6"],
+    count: Int64[Tensor, " B"],
+    tolerance: float,
+) -> Float32[Tensor, "B C"]:
+    """The height at which every candidate footprint comes to rest.
+
+    A footprint rests on the highest placed box whose footprint overlaps it by
+    more than half a pitch on both axes, or on the floor (height 0) when no box
+    does. Footprints that only touch have a shared span of 0, so they do not
+    overlap. There is no support or stability condition.
+
+    Every footprint is tested against every box row, so the largest tensor here
+    has ``B * C * max_items`` entries.
+    """
+    B, C, _ = low_xy.shape
+    max_items = boxes.shape[1]
+    half = tolerance / 2
+
+    # The shared span of each candidate footprint and each box footprint.
+    span: Float32[Tensor, "B C max_items 2"] = torch.minimum(
+        high_xy[:, :, None, :], boxes[:, None, :, 3:5]
+    ) - torch.maximum(low_xy[:, :, None, :], boxes[:, None, :, 0:2])
+    row = torch.arange(max_items, device=boxes.device)
+    placed: Bool[Tensor, "B max_items"] = row[None, :] < count[:, None]
+    overlaps: Bool[Tensor, "B C max_items"] = placed[:, None, :] & (span > half).all(
+        dim=3
+    )
+
+    # The floor is at height 0 and every top is positive, so filling with 0
+    # gives "the highest overlapping top, or the floor".
+    tops: Float32[Tensor, "B C max_items"] = boxes[:, None, :, 5].expand(
+        B, C, max_items
+    )
+    return torch.where(overlaps, tops, torch.zeros_like(tops)).amax(dim=2)
+
+
+def legal_candidates(
+    low_xy: Float32[Tensor, "B C 2"],
+    high_xy: Float32[Tensor, "B C 2"],
+    low_z: Float32[Tensor, "B C"],
+    items: Float32[Tensor, "B m 3"],
+    live: Bool[Tensor, "B num_sources 4"],
+    count: Int64[Tensor, " B"],
+    bin_size: Float32[Tensor, " 3"],
+    tolerance: float,
+) -> tuple[Float32[Tensor, "B C 6"], Bool[Tensor, "B C"]]:
+    """The landed box of every candidate, and whether the placement is legal.
+
+    ``valid[b, c]`` is true exactly when all of these hold:
+
+    - the item is present (a zero row is "no item");
+    - the point is live;
+    - the footprint lies inside the floor;
+    - the top does not exceed the bin height;
+    - the box list has a free row (``count < max_items``).
+
+    Two candidates that give the same box are both valid.
+
+    ``candidates[b, c]`` is the landed box of a valid candidate, and all zeros
+    for an invalid one.
+    """
+    m, num_sources = items.shape[1], live.shape[1]
+    max_items = num_sources - 1  # source 0 is the floor
+    half = tolerance / 2
+
+    # The top of every landed box: the height of its item above where it rests.
+    size_z: Float32[Tensor, "B C"] = _flatten_table(
+        items[:, :, None, None, None, 2], m, num_sources
+    )
+    high_z: Float32[Tensor, "B C"] = snap_to_lattice(low_z + size_z, tolerance)
+
+    # Two conditions that hold for a whole slice of the table: the item for
+    # every candidate of that item, the point for every candidate at that point.
+    item_has_size: Bool[Tensor, "B m"] = (items != 0).any(dim=2)
+    item_present: Bool[Tensor, "B C"] = _flatten_table(
+        item_has_size[:, :, None, None, None], m, num_sources
+    )
+    point_live: Bool[Tensor, "B C"] = _flatten_table(
+        live[:, None, :, :, None], m, num_sources
+    )
+
+    inside_floor: Bool[Tensor, "B C"] = (low_xy >= -half).all(dim=2) & (
+        high_xy - bin_size[:2] <= half
+    ).all(dim=2)
+    under_height: Bool[Tensor, "B C"] = high_z - bin_size[2] <= half
+    has_free_row: Bool[Tensor, "B 1"] = (count < max_items)[:, None]
+    valid: Bool[Tensor, "B C"] = (
+        item_present & point_live & inside_floor & under_height & has_free_row
+    )
+
+    candidates = torch.cat(
+        [low_xy, low_z[:, :, None], high_xy, high_z[:, :, None]], dim=2
+    )  # (B, C, 6)
+    candidates = torch.where(
+        valid[:, :, None], candidates, torch.zeros_like(candidates)
+    )
+    return candidates, valid
+
+
 def landed_candidates(
     boxes: Float32[Tensor, "B max_items 6"],
     count: Int64[Tensor, " B"],
@@ -106,79 +277,22 @@ def landed_candidates(
 ]:
     """Every candidate placement of the first m visible items, landed and checked.
 
-    The candidates form a table with axes ``(item, source, source_corner,
-    box_corner)`` (see ``binpack3d.indexing``), flattened row-major, so entry
-    ``c`` is the candidate with flat index ``c``.
+    This is the set of legal actions of a state. The candidates form a table
+    with axes ``(item, source, source_corner, box_corner)`` (see
+    ``binpack3d.indexing``), flattened row-major, so entry ``c`` is the
+    candidate with flat index ``c``.
 
-    A candidate puts corner ``box_corner`` of the item on the point of
-    ``(source, source_corner)``. It then rests on the highest placed box whose
-    footprint overlaps its own by more than half a pitch on both axes, or on the
-    floor. There is no support or stability condition.
-
-    ``valid[b, c]`` is true exactly when the placement is legal: the item is
-    present (a zero row is "no item"), the point is live, the footprint lies
-    inside the floor, the top does not exceed the bin height, and the box list
-    has a free row. Two candidates that give the same box are both valid.
-
-    ``candidates[b, c]`` is the landed box of a valid candidate, and all zeros
-    for an invalid one.
+    ``candidates[b, c]`` is the box that candidate ``c`` adds to bin ``b``, and
+    all zeros when ``valid[b, c]`` is false. The four stages below build it;
+    each one states its own rule.
     """
-    B, max_items, _ = boxes.shape
-    m = items.shape[1]
-    num_sources = max_items + 1
-    device = boxes.device
-    half = tolerance / 2
-
+    # 1. Where a box may be attached: the corners of the floor and of the boxes.
     points, live = corner_points(boxes, count, bin_size, tolerance)
-
-    # Which side of the new box sits on the point, per box corner k = b1 + 2 * b2:
-    # the box extends to the low side of the point on an axis whose bit is 1.
-    high_side = boxes.new_tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-
-    # The footprint of every table entry. Axes: (B, m, source, q, k, xy).
-    point = points[:, None, :, :, None, :]  # (B, 1, num_sources, 4, 1, 2)
-    size_xy = items[:, :, None, None, None, :2]  # (B, m, 1, 1, 1, 2)
-    low_xy = snap_to_lattice(point - high_side * size_xy, tolerance)
-    high_xy = snap_to_lattice(low_xy + size_xy, tolerance)
-
-    # Flatten the four table axes. Row-major order is the candidate index, so
-    # the index arithmetic lives in binpack3d.indexing only.
-    table = (B, m, num_sources, 4, 4)
-    C = candidate_count(m, max_items)
-    low_xy = low_xy.reshape(B, C, 2)
-    high_xy = high_xy.reshape(B, C, 2)
-    size_z = items[:, :, None, None, None, 2].expand(table).reshape(B, C)
-    item_present = (items != 0).any(dim=2)  # (B, m)
-    item_present = item_present[:, :, None, None, None].expand(table).reshape(B, C)
-    point_live = live[:, None, :, :, None].expand(table).reshape(B, C)
-
-    # Landing. Test every candidate footprint against every box footprint,
-    # (B, C, max_items): they overlap when the shared span exceeds half a pitch
-    # on both axes. Footprints that only touch have a span of 0.
-    span = torch.minimum(high_xy[:, :, None, :], boxes[:, None, :, 3:5]) - (
-        torch.maximum(low_xy[:, :, None, :], boxes[:, None, :, 0:2])
-    )  # (B, C, max_items, 2)
-    row = torch.arange(max_items, device=device)
-    placed = row[None, :] < count[:, None]  # (B, max_items)
-    overlaps = placed[:, None, :] & (span > half).all(dim=3)  # (B, C, max_items)
-    tops = boxes[:, None, :, 5].expand(B, C, max_items)
-    # The floor is at height 0 and every top is positive, so filling with 0
-    # gives "the highest overlapping top, or the floor".
-    low_z = torch.where(overlaps, tops, torch.zeros_like(tops)).amax(dim=2)  # (B, C)
-    high_z = snap_to_lattice(low_z + size_z, tolerance)
-
-    # Validity: the placement is legal, and nothing else.
-    inside_floor = (low_xy >= -half).all(dim=2) & (high_xy - bin_size[:2] <= half).all(
-        dim=2
+    # 2. The footprint of each item at each point, for each of its four corners.
+    low_xy, high_xy = candidate_footprints(points, items, tolerance)
+    # 3. Landing: the height at which each footprint comes to rest.
+    low_z = landing_heights(low_xy, high_xy, boxes, count, tolerance)
+    # 4. The landed boxes, and which of them are legal placements.
+    return legal_candidates(
+        low_xy, high_xy, low_z, items, live, count, bin_size, tolerance
     )
-    under_height = high_z - bin_size[2] <= half
-    has_free_row = (count < max_items)[:, None]  # (B, 1)
-    valid = item_present & point_live & inside_floor & under_height & has_free_row
-
-    candidates = torch.cat(
-        [low_xy, low_z[:, :, None], high_xy, high_z[:, :, None]], dim=2
-    )  # (B, C, 6)
-    candidates = torch.where(
-        valid[:, :, None], candidates, torch.zeros_like(candidates)
-    )
-    return candidates, valid

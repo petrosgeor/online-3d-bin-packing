@@ -5,7 +5,14 @@ import pytest
 import torch
 from torch import Tensor
 
-from binpack3d.candidates import corner_points, landed_candidates, snap_to_lattice
+from binpack3d.candidates import (
+    candidate_footprints,
+    corner_points,
+    landed_candidates,
+    landing_heights,
+    legal_candidates,
+    snap_to_lattice,
+)
 from binpack3d.indexing import candidate_count, candidate_index_from_parts
 
 TOLERANCE = 1e-4
@@ -369,3 +376,85 @@ def test_bins_are_independent(device: str) -> None:
     assert torch.equal(valid[0], alone_empty[1])
     assert torch.equal(candidates[1], alone_one[0])
     assert torch.equal(valid[1], alone_one[1])
+
+
+# --- the stages of landed_candidates, one at a time ----------------------------
+
+
+def test_footprints_of_the_four_box_corners_on_one_point(device: str) -> None:
+    # Two sources (the floor and one box row) whose corners are all the point
+    # (0.5, 0.4).
+    points = torch.tensor([0.5, 0.4], device=device).expand(1, 2, 4, 2)
+    low_xy, high_xy = candidate_footprints(
+        points, _items([(0.3, 0.2, 0.1)], device), TOLERANCE
+    )
+    assert low_xy.shape == high_xy.shape == (1, 32, 2)
+    # Rows 0..3 are source corner 0 with box corner k = 0, 1, 2, 3: the box
+    # extends to the low side of the point on each axis whose bit of k is 1.
+    expected_low = torch.tensor(
+        [[0.5, 0.4], [0.2, 0.4], [0.5, 0.2], [0.2, 0.2]], device=device
+    )
+    expected_high = torch.tensor(
+        [[0.8, 0.6], [0.5, 0.6], [0.8, 0.4], [0.5, 0.4]], device=device
+    )
+    assert torch.allclose(low_xy[0, :4], expected_low, rtol=0.0, atol=HALF)
+    assert torch.allclose(high_xy[0, :4], expected_high, rtol=0.0, atol=HALF)
+
+
+def test_footprints_are_not_checked(device: str) -> None:
+    boxes, count = _boxes([], max_items=4, device=device)
+    points, _ = corner_points(boxes, count, _bin((1.0, 1.0, 1.0), device), TOLERANCE)
+    low_xy, high_xy = candidate_footprints(
+        points, _items([(0.3, 0.2, 0.1)], device), TOLERANCE
+    )
+    # Corner 1 of the box on the pallet corner (0, 0) lies outside the floor.
+    # The footprint is returned as it is; legality is a later stage.
+    c = _index(0, source=0, source_corner=0, box_corner=1, m=1, max_items=4)
+    want_low = torch.tensor([-0.3, 0.0], device=device)
+    want_high = torch.tensor([0.0, 0.2], device=device)
+    assert torch.allclose(low_xy[0, c], want_low, rtol=0.0, atol=HALF)
+    assert torch.allclose(high_xy[0, c], want_high, rtol=0.0, atol=HALF)
+
+
+def test_landing_heights_of_given_footprints(device: str) -> None:
+    # A is low and B, beside it, is high. A third row is filled but not placed.
+    box_a = (0.0, 0.0, 0.0, 0.3, 0.2, 0.1)
+    box_b = (0.3, 0.0, 0.0, 0.6, 0.2, 0.4)
+    boxes, count = _boxes([box_a, box_b], max_items=4, device=device)
+    boxes[0, 2] = torch.tensor([0.6, 0.0, 0.0, 1.0, 0.2, 0.9], device=device)
+
+    low_xy = torch.tensor(
+        [[[0.0, 0.0], [0.2, 0.0], [0.0, 0.2], [0.7, 0.0]]], device=device
+    )
+    high_xy = torch.tensor(
+        [[[0.3, 0.2], [0.4, 0.2], [0.3, 0.4], [0.9, 0.2]]], device=device
+    )
+    low_z = landing_heights(low_xy, high_xy, boxes, count, TOLERANCE)
+    assert low_z.shape == (1, 4)
+    # Over A only; over A and B, so on the higher one; touching A's edge, so on
+    # the floor; over the row that is not placed, so on the floor.
+    want = torch.tensor([[0.1, 0.4, 0.0, 0.0]], device=device)
+    assert torch.allclose(low_z, want, rtol=0.0, atol=HALF)
+
+
+def test_the_four_stages_give_the_landed_candidates(device: str) -> None:
+    boxes, count = _boxes([BOX_A], max_items=4, device=device)
+    items = _items([(0.2, 0.2, 0.2), (0.5, 0.3, 0.1)], device)
+    bin_size = _bin((1.0, 1.0, 1.0), device)
+
+    points, live = corner_points(boxes, count, bin_size, TOLERANCE)
+    low_xy, high_xy = candidate_footprints(points, items, TOLERANCE)
+    low_z = landing_heights(low_xy, high_xy, boxes, count, TOLERANCE)
+    candidates, valid = legal_candidates(
+        low_xy, high_xy, low_z, items, live, count, bin_size, TOLERANCE
+    )
+
+    expected_candidates, expected_valid = landed_candidates(
+        boxes, count, items, bin_size, TOLERANCE
+    )
+    assert torch.equal(valid, expected_valid)
+    assert torch.equal(candidates, expected_candidates)
+    # A valid row is the footprint with the landing height and the item's top.
+    c = _index(1, source=1, source_corner=0, box_corner=0, m=2, max_items=4)
+    assert valid[0, c]
+    _assert_box(candidates[0, c], (0.0, 0.0, 0.1, 0.5, 0.3, 0.2))
