@@ -18,6 +18,10 @@ dependencies = [
 requires = ["uv_build>=0.10.6,<0.11.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+# One distribution with two packages: the 2D baseline and the 3D environment.
+module-name = ["binpack2d", "binpack3d"]
+
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
@@ -39,5 +43,5 @@ dev = [
 ignore = ["F722"]
 
 [tool.pytest.ini_options]
-# Check every jaxtyping annotation in binpack2d at runtime while testing.
-addopts = "--jaxtyping-packages=binpack2d,beartype.beartype"
+# Check every jaxtyping annotation in both packages at runtime while testing.
+addopts = "--jaxtyping-packages=binpack2d,binpack3d,beartype.beartype"
