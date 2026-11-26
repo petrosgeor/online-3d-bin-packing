@@ -66,3 +66,13 @@ def append_item(
 ) -> Float32[Tensor, "N j+1 3"]:
     """Put the arriving item in a new last slot of each window."""
     return torch.cat([kept_items, arriving.unsqueeze(1)], dim=1)
+
+
+def unknown_item(num_rows: int, device: torch.device) -> Float32[Tensor, "num_rows 3"]:
+    """Return ``num_rows`` items that stand for "the arriving item is not known".
+
+    Each one is a zero row, the same row that means "no item" in a window. In an
+    afterstate the last slot always holds it: the item that arrives next is not
+    revealed yet, whether or not the sequence has one left.
+    """
+    return torch.zeros(num_rows, 3, dtype=torch.float32, device=device)
