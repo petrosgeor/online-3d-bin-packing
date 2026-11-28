@@ -80,6 +80,7 @@ def train(
     steps_per_bin: int,
     batch_size: int,
     eval_every: int,
+    chunk_size: int,
     generator: torch.Generator,
     writer: SummaryWriter,
 ) -> None:
@@ -99,19 +100,23 @@ def train(
         eval_every: evaluate at the start of every round whose index is a
             multiple of this, starting with round 0. The final network is
             always evaluated after the last round, at index ``rounds``.
+        chunk_size: the number of afterstates the network scores in one call
+            when acting. Peak GPU memory grows with it.
         generator: a CPU random generator for the order of the samples.
         writer: receives ``train/loss``, ``train/target_mean`` and
             ``train/target_variance`` every round, and ``eval/fill`` on
             evaluation rounds.
 
     Raises:
-        ValueError: if ``rounds`` or ``eval_every`` is less than 1, or if
-            ``network`` and ``env`` differ in lookahead.
+        ValueError: if ``rounds``, ``eval_every`` or ``chunk_size`` is less
+            than 1, or if ``network`` and ``env`` differ in lookahead.
     """
     if rounds < 1:
         raise ValueError(f"rounds must be at least 1, got {rounds}")
     if eval_every < 1:
         raise ValueError(f"eval_every must be at least 1, got {eval_every}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
     if network.lookahead != env.lookahead:
         raise ValueError(
             f"network has lookahead {network.lookahead}, env has {env.lookahead}"
@@ -120,7 +125,7 @@ def train(
 
     def policy(obs: Observation) -> Int64[Tensor, "B 3"]:
         # Reads the network as it is now, so it follows every update.
-        return greedy_actions(one_step_scores(network, obs))
+        return greedy_actions(one_step_scores(network, obs, chunk_size))
 
     def log_evaluation(index: int) -> None:
         fills: Float32[Tensor, " n"] = evaluate(
