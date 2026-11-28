@@ -33,6 +33,7 @@ torch = { index = "pytorch-cu130" }
 [dependency-groups]
 dev = [
     "beartype>=0.23.1",
+    "ipython>=9.19.1",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
 ]
