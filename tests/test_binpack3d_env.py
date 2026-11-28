@@ -90,9 +90,10 @@ def test_invalid_parameters_raise(kwargs: dict[str, Any]) -> None:
 
 def test_a_bin_size_without_three_sides_raises() -> None:
     # Under pytest the type annotation rejects the pair first (TypeError);
-    # without the runtime type checks the constructor's own check does.
+    # without the runtime type checks the constructor's own check does. The
+    # wrong size is the point of the test, so the static check is silenced.
     with pytest.raises((TypeError, ValueError)):
-        _env(bin_size=(1.0, 1.0))
+        _env(bin_size=(1.0, 1.0))  # pyright: ignore[reportArgumentType]
 
 
 def test_use_before_reset_raises() -> None:

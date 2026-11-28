@@ -36,7 +36,8 @@ def test_evaluate_matches_playing_each_sequence_alone():
             env = evaluation_env(eval_set, lookahead=2)
             only_b = torch.zeros(eval_set.num_bins, dtype=torch.bool)
             only_b[b] = True
-            for _ in range(j + 1):  # advance bin b to its episode j
+            obs = env.reset(only_b)  # bin b's episode 0
+            for _ in range(j):  # advance bin b to its episode j
                 obs = env.reset(only_b)
             bins_indices = torch.tensor([b])
             while not env.done[b]:

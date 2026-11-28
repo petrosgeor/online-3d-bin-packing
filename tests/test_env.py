@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 from helpers import FixedGenerator, random_valid_actions
@@ -6,8 +8,8 @@ from binpack2d.env import BinPackingEnv
 from binpack2d.generators import CuttingGenerator, UniformGenerator
 
 
-def make_env(**overrides) -> BinPackingEnv:
-    args = {
+def make_env(**overrides: Any) -> BinPackingEnv:
+    args: dict[str, Any] = {
         "batch_size": 4,
         "height": 10,
         "width": 10,

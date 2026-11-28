@@ -35,6 +35,7 @@ dev = [
     "beartype>=0.23.1",
     "ipython>=9.19.1",
     "matplotlib>=3.11.2",
+    "pyright>=1.1.414",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
 ]
@@ -43,6 +44,14 @@ dev = [
 # jaxtyping shape strings such as Float[Tensor, "B H W"] look like broken
 # forward references to pyflakes; F722 is a false positive for them.
 ignore = ["F722"]
+
+[tool.pyright]
+include = ["src", "tests", "scripts"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+# The project's uv environment, for editors and a pyright run outside uv.
+venvPath = "."
+venv = ".venv"
 
 [tool.pytest.ini_options]
 # Check every jaxtyping annotation in both packages at runtime while testing.
