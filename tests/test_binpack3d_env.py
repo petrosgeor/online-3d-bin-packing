@@ -264,8 +264,9 @@ def test_step_returns_the_mask_of_the_new_state(device: str) -> None:
     env = _env(device, generator=FixedGenerator([ITEM_A, ITEM_B]))
     env.reset()
     obs, _, _ = env.step(torch.tensor([_index(env, 0, 0, 0, 0)], device=device))
-    # The next item is B. On corner 0 of box A (source 1) it lands on top of A.
-    on_top = _index(env, 0, 1, 0, 0)
+    # The next item is B. On the pallet corner (0, 0), which is also corner 0
+    # of box A, it lands on top of A.
+    on_top = _index(env, 0, 0, 0, 0)
     assert obs.valid[0, on_top]
     _assert_close(obs.candidates[0, on_top], [0.0, 0.0, 0.1, 0.2, 0.2, 0.3])
     # Sources of boxes that are not placed offer nothing.

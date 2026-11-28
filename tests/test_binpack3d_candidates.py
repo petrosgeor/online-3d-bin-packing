@@ -129,7 +129,9 @@ def test_points_of_a_placed_box(device: str) -> None:
         [[0.0, 0.0], [0.3, 0.0], [0.0, 0.2], [0.3, 0.2]], device=device
     )
     assert torch.allclose(points[0, 1], expected, rtol=0.0, atol=HALF)
-    assert live[0, 1].all()
+    # Corner 0 of the box is the pallet corner (0, 0), an earlier point.
+    assert not live[0, 1, 0]
+    assert live[0, 1, 1:].all()
     assert not live[0, 2:].any()
 
 
@@ -151,11 +153,12 @@ def test_a_later_box_covers_a_point_but_not_a_point_on_its_edge(device: str) -> 
     assert not live[0, 1, 3]
     # Corner 1 of A, (0.3, 0), lies on the edge y = 0 of the later footprint.
     assert live[0, 1, 1]
-    # Corners 0 and 2 of A lie on the edge x = 0.
-    assert live[0, 1, 0]
+    # Corner 2 of A lies on the edge x = 0. (Corner 0 of A is the pallet
+    # corner (0, 0), so it is a copy.)
     assert live[0, 1, 2]
-    # The later box's own corners are points.
-    assert live[0, 2].all()
+    # The later box's own corners are points, except corner 0, at (0, 0).
+    assert not live[0, 2, 0]
+    assert live[0, 2, 1:].all()
 
 
 def test_an_earlier_box_does_not_cover_a_point(device: str) -> None:
@@ -172,6 +175,30 @@ def test_pallet_corners_stay_points(device: str) -> None:
     boxes, count = _boxes([(0.0, 0.0, 0.0, 1.0, 1.0, 0.1)], max_items=2, device=device)
     _, live = corner_points(boxes, count, _bin((1.0, 1.0, 1.0), device), TOLERANCE)
     assert live[0, 0].all()
+    # The box's corners are the pallet corners again, so they are copies.
+    assert not live[0, 1].any()
+
+
+def test_a_copy_of_an_earlier_point_is_not_live(device: str) -> None:
+    second = (0.3, 0.0, 0.0, 0.5, 0.2, 0.2)
+    boxes, count = _boxes([BOX_A, second], max_items=3, device=device)
+    _, live = corner_points(boxes, count, _bin((1.0, 1.0, 1.0), device), TOLERANCE)
+    # Corners 1 and 3 of A, (0.3, 0) and (0.3, 0.2), are also corners 0 and 2
+    # of the second box.
+    assert live[0, 1, 1] and live[0, 1, 3]
+    assert not live[0, 2, 0] and not live[0, 2, 2]
+    assert live[0, 2, 1] and live[0, 2, 3]
+
+
+def test_a_copy_of_a_covered_point_stays_live(device: str) -> None:
+    # Corner 3 of A, (0.3, 0.2), is covered by the second box. The third box
+    # has its corner 0 there too; no box placed after it covers it.
+    cover = (0.2, 0.1, 0.1, 0.4, 0.3, 0.2)
+    third = (0.3, 0.2, 0.0, 0.5, 0.4, 0.1)
+    boxes, count = _boxes([BOX_A, cover, third], max_items=4, device=device)
+    _, live = corner_points(boxes, count, _bin((1.0, 1.0, 1.0), device), TOLERANCE)
+    assert not live[0, 1, 3]
+    assert live[0, 3, 0]
 
 
 # --- landed_candidates: footprint and landing ----------------------------------
@@ -210,7 +237,8 @@ def test_footprint_with_corner_3_on_the_point(device: str) -> None:
 
 def test_landing_on_a_box(device: str) -> None:
     candidates, valid = _land([BOX_A], [(0.2, 0.2, 0.2)], device)
-    c = _index(0, source=1, source_corner=0, box_corner=0, m=1, max_items=4)
+    # The pallet corner (0, 0); A's own corner 0 there is a copy of it.
+    c = _index(0, source=0, source_corner=0, box_corner=0, m=1, max_items=4)
     assert valid[c]
     _assert_box(candidates[c], (0.0, 0.0, 0.1, 0.2, 0.2, 0.3))
 
@@ -224,7 +252,8 @@ def test_touching_footprints_do_not_stack(device: str) -> None:
 
 def test_overhang_is_allowed(device: str) -> None:
     candidates, valid = _land([BOX_A], [(0.5, 0.2, 0.2)], device)
-    c = _index(0, source=1, source_corner=0, box_corner=0, m=1, max_items=4)
+    # The pallet corner (0, 0); A's own corner 0 there is a copy of it.
+    c = _index(0, source=0, source_corner=0, box_corner=0, m=1, max_items=4)
     assert valid[c]
     _assert_box(candidates[c], (0.0, 0.0, 0.1, 0.5, 0.2, 0.3))
 
@@ -300,7 +329,8 @@ def test_above_the_bin_height_is_invalid(device: str) -> None:
 
 def test_a_box_that_reaches_the_bin_height_exactly_is_valid(device: str) -> None:
     _, valid = _land([BOX_A], [(0.2, 0.2, 0.2)], device, bin_size=(1.0, 1.0, 0.3))
-    c = _index(0, source=1, source_corner=0, box_corner=0, m=1, max_items=4)
+    # The pallet corner (0, 0); A's own corner 0 there is a copy of it.
+    c = _index(0, source=0, source_corner=0, box_corner=0, m=1, max_items=4)
     assert valid[c]
 
 
@@ -339,15 +369,27 @@ def test_a_full_box_list_has_no_valid_candidate(device: str) -> None:
     assert not valid.any()
 
 
-def test_duplicate_placements_are_both_valid(device: str) -> None:
-    # Corner 0 of A and corner 0 of the pallet are the same point, (0, 0).
+def test_a_place_gives_its_candidates_once(device: str) -> None:
+    # Corner 0 of A and corner 0 of the pallet are the same point, (0, 0);
+    # only the pallet's, the earlier one, gives candidates.
     candidates, valid = _land([BOX_A], [(0.2, 0.2, 0.2)], device)
     from_pallet = _index(0, source=0, source_corner=0, box_corner=0, m=1, max_items=4)
     from_box = _index(0, source=1, source_corner=0, box_corner=0, m=1, max_items=4)
     assert valid[from_pallet]
-    assert valid[from_box]
+    assert not valid[from_box]
     _assert_box(candidates[from_pallet], (0.0, 0.0, 0.1, 0.2, 0.2, 0.3))
-    assert torch.equal(candidates[from_pallet], candidates[from_box])
+
+
+def test_two_points_can_still_give_the_same_box(device: str) -> None:
+    # A is 0.3 wide, and so is the item. Corner 0 of the item on the pallet
+    # corner (0, 0) and corner 1 of the item on A's corner (0.3, 0) give the
+    # same footprint, so the same box: two different points, both valid.
+    candidates, valid = _land([BOX_A], [(0.3, 0.2, 0.2)], device)
+    first = _index(0, source=0, source_corner=0, box_corner=0, m=1, max_items=4)
+    second = _index(0, source=1, source_corner=1, box_corner=1, m=1, max_items=4)
+    assert valid[first]
+    assert valid[second]
+    assert torch.equal(candidates[first], candidates[second])
 
 
 def test_rows_of_invalid_candidates_are_zero(device: str) -> None:
@@ -455,6 +497,6 @@ def test_the_four_stages_give_the_landed_candidates(device: str) -> None:
     assert torch.equal(valid, expected_valid)
     assert torch.equal(candidates, expected_candidates)
     # A valid row is the footprint with the landing height and the item's top.
-    c = _index(1, source=1, source_corner=0, box_corner=0, m=2, max_items=4)
+    c = _index(1, source=0, source_corner=0, box_corner=0, m=2, max_items=4)
     assert valid[0, c]
     _assert_box(candidates[0, c], (0.0, 0.0, 0.1, 0.5, 0.3, 0.2))

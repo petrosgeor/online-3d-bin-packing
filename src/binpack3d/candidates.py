@@ -56,12 +56,18 @@ def corner_points(
     Corner ``q = b1 + 2 * b2`` takes the high-x side when ``b1 = 1`` and the
     high-y side when ``b2 = 1``.
 
-    ``live[b, s, q]`` is true when the source exists (the floor always does, a
-    box when its row is below ``count``) and the point is not covered. A point
-    is covered when it lies strictly inside the footprint of a box placed later
-    than its source, by more than half a pitch on both axes. Rows are in
-    placement order, so "later than source s" means "row >= s"; every box is
-    later than the floor.
+    ``live[b, s, q]`` is true when all of these hold:
+
+    - the source exists (the floor always does, a box when its row is below
+      ``count``);
+    - the point is not covered: it does not lie strictly inside the footprint
+      of a box placed later than its source, by more than half a pitch on both
+      axes. Rows are in placement order, so "later than source s" means
+      "row >= s"; every box is later than the floor;
+    - the point is not a copy: no earlier point in table order (lower source,
+      then lower corner code) that exists and is not covered lies at the same
+      place, within half a pitch on both axes. So each place gives its
+      candidates once.
     """
     B, max_items, _ = boxes.shape
     device = boxes.device
@@ -99,8 +105,28 @@ def corner_points(
     )
     covering = strictly_inside & placed[:, None, None, :] & later[None, :, None, :]
     covered = covering.any(dim=3)  # (B, max_items + 1, 4)
+    uncovered: Bool[Tensor, "B max_items+1 4"] = exists[:, :, None] & ~covered
 
-    live = exists[:, :, None] & ~covered
+    # Copies: test every point against every other point of the same bin, in
+    # table order, flattened to one axis of num_points = 4 * (max_items + 1).
+    num_points = NUM_CORNERS * (max_items + 1)
+    flat_points: Float32[Tensor, "B num_points 2"] = points.reshape(B, num_points, 2)
+    flat_uncovered: Bool[Tensor, "B num_points"] = uncovered.reshape(B, num_points)
+    same_place: Bool[Tensor, "B num_points num_points"] = (
+        (flat_points[:, :, None, :] - flat_points[:, None, :, :]).abs() <= half
+    ).all(dim=3)
+    index = torch.arange(num_points, device=device)
+    # earlier[i, j]: point j comes before point i in table order.
+    earlier: Bool[Tensor, "num_points num_points"] = index[None, :] < index[:, None]
+
+    # Point i is a copy when some earlier point j at the same place exists and
+    # is not covered. Only such a j counts: the points of boxes not placed yet
+    # sit at (0, 0), and the copy of a covered point must stay live.
+    duplicate: Bool[Tensor, "B num_points"] = (
+        same_place & earlier[None, :, :] & flat_uncovered[:, None, :]
+    ).any(dim=2)
+
+    live = uncovered & ~duplicate.reshape(B, max_items + 1, NUM_CORNERS)
     return points, live
 
 
@@ -222,7 +248,9 @@ def legal_candidates(
     - the top does not exceed the bin height;
     - the box list has a free row (``count < max_items``).
 
-    Two candidates that give the same box are both valid.
+    Points at the same place are given once (see ``corner_points``). Two
+    different points can still give the same box, for an item whose side
+    equals their distance; both candidates are then valid.
 
     ``candidates[b, c]`` is the landed box of a valid candidate, and all zeros
     for an invalid one.
