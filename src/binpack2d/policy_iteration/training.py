@@ -5,11 +5,15 @@ from jaxtyping import Float32, Int64
 from torch import Tensor
 from torch.utils.tensorboard import SummaryWriter
 
-from binpack2d.acting import greedy_actions, one_step_scores
-from binpack2d.collection import ValueDataset, collect_rollout, value_dataset
-from binpack2d.env import BinPackingEnv, Observation
+from binpack2d.env.environment import BinPackingEnv, Observation
 from binpack2d.evaluation import EvaluationSet, evaluate
-from binpack2d.value import ValueNetwork
+from binpack2d.policy_iteration.acting import greedy_actions, one_step_scores
+from binpack2d.policy_iteration.collection import (
+    ValueDataset,
+    collect_rollout,
+    value_dataset,
+)
+from binpack2d.policy_iteration.value import ValueNetwork
 
 
 def fit_value(

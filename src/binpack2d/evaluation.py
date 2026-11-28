@@ -6,9 +6,9 @@ import torch
 from jaxtyping import Float32, Int64
 from torch import Tensor
 
-from binpack2d.collection import Policy
-from binpack2d.env import BinPackingEnv
-from binpack2d.generators import ItemGenerator
+from binpack2d.env.environment import BinPackingEnv
+from binpack2d.env.generators import ItemGenerator
+from binpack2d.policies import Policy
 
 
 @dataclass(frozen=True)

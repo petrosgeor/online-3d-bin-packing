@@ -6,10 +6,12 @@ Rectangles with integer sides arrive one at a time and go into a single W x H gr
 
 ## Status
 
-- Batched environment with action masks (`env.py`, `placement.py`).
-- Afterstate value network (`value.py`) and a greedy one-step lookahead policy over it (`acting.py`).
-- Rollout collection with Monte Carlo targets (`collection.py`) and evaluation on fixed item sequences (`evaluation.py`).
-- Training loop (`training.py`) in progress.
+The package has three parts: `env/` (the environment), `policies/` (the policy type) and `policy_iteration/` (the method).
+
+- Batched environment with action masks (`env/environment.py`, `env/placement.py`).
+- Afterstate value network (`policy_iteration/value.py`) and a greedy one-step lookahead policy over it (`policy_iteration/acting.py`).
+- Rollout collection with Monte Carlo targets (`policy_iteration/collection.py`) and evaluation on fixed item sequences (`evaluation.py`).
+- Training loop (`policy_iteration/training.py`) in progress.
 
 ## Usage
 

@@ -2,7 +2,7 @@ import torch
 from jaxtyping import Bool
 from torch import Tensor
 
-from binpack2d.placement import valid_placements
+from binpack2d.env.placement import valid_placements
 
 
 def one_item(grid_rows: list[str], h: int, w: int) -> Bool[Tensor, "H W"]:

@@ -1,9 +1,9 @@
 import torch
-from helpers import first_valid_actions, random_valid_actions
+from helpers2d import first_valid_actions, random_valid_actions
 
-from binpack2d.env import BinPackingEnv, Observation
+from binpack2d.env.environment import BinPackingEnv, Observation
+from binpack2d.env.generators import UniformGenerator
 from binpack2d.evaluation import EvaluationSet, evaluate, evaluation_env
-from binpack2d.generators import UniformGenerator
 
 
 def small_set() -> EvaluationSet:

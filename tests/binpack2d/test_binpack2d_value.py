@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from binpack2d.value import ValueNetwork
+from binpack2d.policy_iteration.value import ValueNetwork
 
 
 def random_afterstates(

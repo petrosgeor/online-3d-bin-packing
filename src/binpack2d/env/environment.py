@@ -7,8 +7,8 @@ import torch
 from jaxtyping import Bool, Float32, Int, Int64, UInt8
 from torch import Tensor
 
-from binpack2d.generators import ItemGenerator, UniformGenerator
-from binpack2d.placement import append_item, place_items, valid_placements
+from binpack2d.env.generators import ItemGenerator, UniformGenerator
+from binpack2d.env.placement import append_item, place_items, valid_placements
 
 
 @dataclass(frozen=True)

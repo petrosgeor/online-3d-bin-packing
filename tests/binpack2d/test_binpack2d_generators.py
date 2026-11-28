@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from binpack2d.generators import CuttingGenerator, UniformGenerator
+from binpack2d.env.generators import CuttingGenerator, UniformGenerator
 
 
 def rng(seed: int = 0) -> torch.Generator:

@@ -4,16 +4,16 @@ import math
 
 import pytest
 import torch
-from helpers import first_valid_actions
+from helpers2d import first_valid_actions
 
-from binpack2d.collection import (
+from binpack2d.env.environment import BinPackingEnv
+from binpack2d.policy_iteration.collection import (
     Rollout,
     bootstrapped_targets,
     chosen_afterstates,
     collect_rollout,
     value_dataset,
 )
-from binpack2d.env import BinPackingEnv
 
 NAN = math.nan
 HEIGHT = WIDTH = 6

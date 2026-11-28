@@ -4,9 +4,9 @@ import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from torch import Tensor
 
-from binpack2d.env import Observation
-from binpack2d.placement import append_item, place_items, unknown_item
-from binpack2d.value import ValueNetwork
+from binpack2d.env.environment import Observation
+from binpack2d.env.placement import append_item, place_items, unknown_item
+from binpack2d.policy_iteration.value import ValueNetwork
 
 
 def one_step_scores(

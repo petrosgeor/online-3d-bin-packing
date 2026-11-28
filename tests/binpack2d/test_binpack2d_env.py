@@ -2,10 +2,10 @@ from typing import Any
 
 import pytest
 import torch
-from helpers import FixedGenerator, random_valid_actions
+from helpers2d import FixedGenerator, random_valid_actions
 
-from binpack2d.env import BinPackingEnv
-from binpack2d.generators import CuttingGenerator, UniformGenerator
+from binpack2d.env.environment import BinPackingEnv
+from binpack2d.env.generators import CuttingGenerator, UniformGenerator
 
 
 def make_env(**overrides: Any) -> BinPackingEnv:

@@ -1,17 +1,14 @@
 """Collecting training data and turning it into value targets."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from torch import Tensor
 
-from binpack2d.env import BinPackingEnv, Observation
-from binpack2d.placement import append_item, place_items, unknown_item
-
-Policy = Callable[[Observation], Int64[Tensor, "B 3"]]
-"""Anything that maps an observation to one ``(item_index, row, col)`` per bin."""
+from binpack2d.env.environment import BinPackingEnv, Observation
+from binpack2d.env.placement import append_item, place_items, unknown_item
+from binpack2d.policies import Policy
 
 
 @dataclass(frozen=True)
