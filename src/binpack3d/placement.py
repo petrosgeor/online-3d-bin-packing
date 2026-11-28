@@ -7,10 +7,11 @@ from torch import Tensor
 
 def place_boxes(
     boxes: Float32[Tensor, "N max_items 6"],
-    count: Int64[Tensor, " N"],     # number of placed boxes so also index of the placed item
+    # number of placed boxes so also index of the placed item
+    count: Int64[Tensor, " N"],
     items: Float32[Tensor, "N k 3"],
     item_index: Int64[Tensor, " N"],
-    landed: Float32[Tensor, "N 6"],     # An already landed box
+    landed: Float32[Tensor, "N 6"],  # An already landed box
     bin_size: Float32[Tensor, " 3"],
 ) -> tuple[
     Float32[Tensor, "N max_items 6"],
