@@ -7,9 +7,8 @@ import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
+from binpack3d.afterstates import candidate_afterstates
 from binpack3d.env import BinPackingEnv, Observation
-from binpack3d.indexing import candidate_parts_from_index
-from binpack3d.placement import append_item, place_boxes, unknown_item
 
 Policy = Callable[[Observation], Int64[Tensor, " B"]]
 """Anything that maps an observation to one candidate index per bin."""
@@ -53,65 +52,6 @@ class ValueDataset:
     """Fill gained from the afterstate to the end of its episode, bootstrapped if cut."""
 
 
-def chosen_afterstates(
-    obs: Observation,
-    actions: Int64[Tensor, " B"],
-    selection_window: int,
-    bin_size: Float32[Tensor, " 3"],
-) -> tuple[
-    Float32[Tensor, "B max_items 6"],
-    Int64[Tensor, " B"],
-    Float32[Tensor, "B k 3"],
-]:
-    """Return each bin's afterstate for the candidate it is about to choose.
-
-    ``actions[b]`` is a candidate index of bin ``b``. The afterstate is built
-    with ``place_boxes`` and ``append_item``, the functions ``env.step`` uses,
-    so its boxes are the boxes the environment has after the step. Its last
-    item slot holds ``unknown_item``, where the environment shows the arriving
-    item.
-
-    Returns:
-        The boxes, the counts and the items of the afterstates.
-
-    Raises:
-        ValueError: if a bin's mask does not allow its candidate.
-    """
-    B, max_items, _ = obs.boxes.shape
-    rows = torch.arange(B, device=actions.device)
-
-    # A candidate that is not valid has a zero row in obs.candidates, so placing
-    # it would add an empty box without any error.
-    allowed: Bool[Tensor, " B"] = obs.valid[rows, actions]
-    if not allowed.all():
-        bins = (~allowed).nonzero().flatten().tolist()
-        raise ValueError(
-            f"candidate is not valid for bins {bins} (see Observation.valid)"
-        )
-
-    # The action (item, box) of each bin: the item is read from the index, the
-    # landed box is the row of the candidates.
-    item_index: Int64[Tensor, " B"]
-    item_index, _, _, _ = candidate_parts_from_index(
-        actions, selection_window, max_items
-    )
-    landed: Float32[Tensor, "B 6"] = obs.candidates[rows, actions]
-
-    # Place it. The reward is not needed here: env.step returns it.
-    boxes_after: Float32[Tensor, "B max_items 6"]
-    count_after: Int64[Tensor, " B"]
-    kept: Float32[Tensor, "B k-1 3"]
-    boxes_after, count_after, kept, _ = place_boxes(
-        obs.boxes, obs.count, obs.items, item_index, landed, bin_size
-    )
-
-    # Fill the last slot: the arriving item is not known.
-    items_after: Float32[Tensor, "B k 3"] = append_item(
-        kept, unknown_item(B, kept.device)
-    )
-    return boxes_after, count_after, items_after
-
-
 def collect_rollout(
     env: BinPackingEnv,
     policy: Policy,
@@ -131,17 +71,24 @@ def collect_rollout(
         raise ValueError(f"steps_per_bin must be at least 1, got {steps_per_bin}")
 
     obs = env.reset()
+    every_bin: Int64[Tensor, " B"] = torch.arange(env.batch_size, device=env.device)
     # One list per field of Rollout; each entry is the block of one step.
     boxes, counts, items, rewards, dones = [], [], [], [], []
 
     for _ in range(steps_per_bin):
-        # Act, and build the afterstate each bin is about to reach.
+        # Act, and build the afterstate each bin is about to reach: one
+        # (bin, candidate) pair per bin. Its reward is the one env.step returns.
         actions: Int64[Tensor, " B"] = policy(obs)
-        boxes_after, count_after, items_after = chosen_afterstates(
-            obs, actions, env.selection_window, env.bin_size
+        boxes_after: Float32[Tensor, "B max_items 6"]
+        count_after: Int64[Tensor, " B"]
+        items_after: Float32[Tensor, "B k 3"]
+        boxes_after, count_after, items_after, _ = candidate_afterstates(
+            obs, every_bin, actions, env.selection_window, env.bin_size
         )
 
         # Play the actions. The next observation is read after the reset.
+        reward: Float32[Tensor, " B"]
+        done: Bool[Tensor, " B"]
         _, reward, done = env.step(actions)
 
         # Record the block of B rows.

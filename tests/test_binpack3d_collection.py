@@ -4,18 +4,17 @@ import math
 
 import pytest
 import torch
-from helpers3d import first_valid_actions, random_valid_actions
+from helpers3d import first_valid_actions
 
+from binpack3d.afterstates import candidate_afterstates
 from binpack3d.collection import (
     Rollout,
     bootstrapped_targets,
-    chosen_afterstates,
     collect_rollout,
     value_dataset,
 )
 from binpack3d.env import BinPackingEnv
 from binpack3d.generators import UniformGenerator
-from binpack3d.indexing import candidate_parts_from_index
 
 NAN = math.nan
 BINS = 4
@@ -36,73 +35,6 @@ def make_env(device: str = "cpu") -> BinPackingEnv:
         seed=0,
         device=device,
     )
-
-
-# --- chosen_afterstates --------------------------------------------------------
-
-
-def test_afterstate_is_the_next_state_without_the_arriving_item(device: str) -> None:
-    env = make_env(device)
-    obs = env.reset()
-    actions = random_valid_actions(obs.valid, torch.Generator().manual_seed(0))
-
-    boxes_after, count_after, items_after = chosen_afterstates(
-        obs, actions, env.selection_window, env.bin_size
-    )
-    new_obs, _, _ = env.step(actions)
-
-    # The boxes are the ones the environment has after the step.
-    assert torch.equal(boxes_after, new_obs.boxes)
-    assert torch.equal(count_after, new_obs.count)
-    # The k - 1 kept items are the same. The last slot is not: the environment
-    # shows the arriving item there, the afterstate does not know it.
-    assert torch.equal(items_after[:, :-1], new_obs.items[:, :-1])
-    assert (items_after[:, -1] == 0).all()
-    assert (new_obs.items[:, -1] != 0).all()
-
-
-def test_afterstate_drops_the_chosen_item(device: str) -> None:
-    env = make_env(device)
-    obs = env.reset()
-    # Bin 0 may only choose the second visible item; the others choose freely.
-    valid = obs.valid.clone()
-    valid[0, : env.num_candidates // WINDOW] = False
-    actions = random_valid_actions(valid, torch.Generator().manual_seed(0))
-    item_index, _, _, _ = candidate_parts_from_index(actions, WINDOW, MAX_ITEMS)
-    assert item_index[0] == 1
-
-    _, _, items_after = chosen_afterstates(
-        obs, actions, env.selection_window, env.bin_size
-    )
-
-    assert items_after.shape == (BINS, LOOKAHEAD, 3)
-    for b in range(BINS):
-        others = [j for j in range(LOOKAHEAD) if j != int(item_index[b])]
-        assert torch.equal(items_after[b, :-1], obs.items[b, others])
-
-
-def test_afterstate_does_not_modify_the_observation(device: str) -> None:
-    env = make_env(device)
-    obs = env.reset()
-    actions = random_valid_actions(obs.valid, torch.Generator().manual_seed(0))
-    boxes, count, items = obs.boxes.clone(), obs.count.clone(), obs.items.clone()
-
-    chosen_afterstates(obs, actions, env.selection_window, env.bin_size)
-
-    assert torch.equal(obs.boxes, boxes)
-    assert torch.equal(obs.count, count)
-    assert torch.equal(obs.items, items)
-
-
-def test_afterstate_of_an_invalid_candidate_raises(device: str) -> None:
-    env = make_env(device)
-    obs = env.reset()
-    actions = random_valid_actions(obs.valid, torch.Generator().manual_seed(0))
-    # Give bin 2 a candidate that its mask does not allow.
-    actions[2] = (~obs.valid[2]).int().argmax()
-
-    with pytest.raises(ValueError, match=r"not valid for bins \[2\]"):
-        chosen_afterstates(obs, actions, env.selection_window, env.bin_size)
 
 
 # --- collect_rollout -----------------------------------------------------------
@@ -139,10 +71,11 @@ def test_rollout_is_what_a_replay_by_hand_records(device: str) -> None:
 
     env = make_env(device)
     obs = env.reset()
+    every_bin = torch.arange(BINS, device=env.device)
     for s in range(S):
         actions = first_valid_actions(obs)
-        boxes_after, count_after, items_after = chosen_afterstates(
-            obs, actions, env.selection_window, env.bin_size
+        boxes_after, count_after, items_after, _ = candidate_afterstates(
+            obs, every_bin, actions, env.selection_window, env.bin_size
         )
         new_obs, reward, done = env.step(actions)
         assert torch.equal(rollout.boxes[s], new_obs.boxes.cpu())

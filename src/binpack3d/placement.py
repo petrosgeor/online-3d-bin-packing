@@ -11,7 +11,7 @@ def place_boxes(
     count: Int64[Tensor, " N"],
     items: Float32[Tensor, "N k 3"],
     item_index: Int64[Tensor, " N"],
-    landed: Float32[Tensor, "N 6"],  # An already landed box
+    landed: Float32[Tensor, "N 6"],  # An already landed box which is going to be placed
     bin_size: Float32[Tensor, " 3"],
 ) -> tuple[
     Float32[Tensor, "N max_items 6"],
