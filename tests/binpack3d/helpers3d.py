@@ -4,7 +4,7 @@ import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
-from binpack3d.env import Observation
+from binpack3d.env.environment import Observation
 
 
 class FixedGenerator:

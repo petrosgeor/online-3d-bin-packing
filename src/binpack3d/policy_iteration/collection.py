@@ -1,17 +1,14 @@
 """Collecting training data and turning it into value targets."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
-from binpack3d.afterstates import candidate_afterstates
-from binpack3d.env import BinPackingEnv, Observation
-
-Policy = Callable[[Observation], Int64[Tensor, " B"]]
-"""Anything that maps an observation to one candidate index per bin."""
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.environment import BinPackingEnv
+from binpack3d.policies import Policy
 
 
 @dataclass(frozen=True)

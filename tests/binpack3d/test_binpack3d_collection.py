@@ -6,15 +6,15 @@ import pytest
 import torch
 from helpers3d import first_valid_actions
 
-from binpack3d.afterstates import candidate_afterstates
-from binpack3d.collection import (
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.environment import BinPackingEnv
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.policy_iteration.collection import (
     Rollout,
     bootstrapped_targets,
     collect_rollout,
     value_dataset,
 )
-from binpack3d.env import BinPackingEnv
-from binpack3d.generators import UniformGenerator
 
 NAN = math.nan
 BINS = 4

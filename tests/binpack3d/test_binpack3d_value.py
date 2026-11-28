@@ -4,10 +4,14 @@ import pytest
 import torch
 from helpers3d import first_valid_actions
 
-from binpack3d.collection import ValueDataset, collect_rollout, value_dataset
-from binpack3d.env import BinPackingEnv
-from binpack3d.generators import UniformGenerator
-from binpack3d.value import AfterstateTokens, ValueNetwork
+from binpack3d.env.environment import BinPackingEnv
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.policy_iteration.collection import (
+    ValueDataset,
+    collect_rollout,
+    value_dataset,
+)
+from binpack3d.policy_iteration.value import AfterstateTokens, ValueNetwork
 
 BINS = 4
 MAX_ITEMS = 8

@@ -19,7 +19,7 @@ import torch
 from jaxtyping import Bool, Float32, Int64, Shaped
 from torch import Tensor
 
-from binpack3d.indexing import NUM_CORNERS, candidate_count
+from binpack3d.env.indexing import NUM_CORNERS, candidate_count
 
 
 def snap_to_lattice(
@@ -140,7 +140,7 @@ def _flatten_table(
     other axes. The four axes are flattened row-major, so entry ``c`` of the
     result belongs to the candidate with flat index ``c``. This is the only
     place where the table becomes a list; the index arithmetic itself lives in
-    ``binpack3d.indexing``.
+    ``binpack3d.env.indexing``.
     """
     B = values.shape[0]
     rest = values.shape[5:]
@@ -307,7 +307,7 @@ def landed_candidates(
 
     This is the set of legal actions of a state. The candidates form a table
     with axes ``(item, source, source_corner, box_corner)`` (see
-    ``binpack3d.indexing``), flattened row-major, so entry ``c`` is the
+    ``binpack3d.env.indexing``), flattened row-major, so entry ``c`` is the
     candidate with flat index ``c``.
 
     ``candidates[b, c]`` is the box that candidate ``c`` adds to bin ``b``, and

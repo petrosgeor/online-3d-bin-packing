@@ -7,10 +7,10 @@ import torch
 from jaxtyping import Bool, Float32, Int, Int64
 from torch import Tensor
 
-from binpack3d.candidates import landed_candidates, snap_to_lattice
-from binpack3d.generators import ItemGenerator
-from binpack3d.indexing import candidate_count, candidate_parts_from_index
-from binpack3d.placement import append_item, place_boxes
+from binpack3d.env.candidates import landed_candidates, snap_to_lattice
+from binpack3d.env.generators import ItemGenerator
+from binpack3d.env.indexing import candidate_count, candidate_parts_from_index
+from binpack3d.env.placement import append_item, place_boxes
 
 MAX_LATTICE_POINTS_PER_SIDE = 2**18
 """A bin side may span at most this many lattice pitches, so that float32
@@ -31,7 +31,7 @@ class Observation:
     candidates: Float32[Tensor, "B C 6"]
     """``candidates[b, c]``: the box that candidate ``c`` would add to bin ``b``,
     already landed; all zeros when the candidate is not valid. The index ``c``
-    is explained in ``binpack3d.indexing``."""
+    is explained in ``binpack3d.env.indexing``."""
     valid: Bool[Tensor, "B C"]
     """``valid[b, c]``: candidate ``c`` is a legal placement in bin ``b``."""
 

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from binpack3d.indexing import (
+from binpack3d.env.indexing import (
     candidate_count,
     candidate_index_from_parts,
     candidate_parts_from_index,

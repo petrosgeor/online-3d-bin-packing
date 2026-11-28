@@ -4,8 +4,8 @@ import torch
 from jaxtyping import Float32, Int64
 from torch import Tensor
 
-from binpack3d.collection import ValueDataset
-from binpack3d.value import ValueNetwork
+from binpack3d.policy_iteration.collection import ValueDataset
+from binpack3d.policy_iteration.value import ValueNetwork
 
 
 def fit_value(

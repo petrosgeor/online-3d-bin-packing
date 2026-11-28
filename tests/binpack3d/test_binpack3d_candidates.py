@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from binpack3d.candidates import (
+from binpack3d.env.candidates import (
     candidate_footprints,
     corner_points,
     landed_candidates,
@@ -13,7 +13,7 @@ from binpack3d.candidates import (
     legal_candidates,
     snap_to_lattice,
 )
-from binpack3d.indexing import candidate_count, candidate_index_from_parts
+from binpack3d.env.indexing import candidate_count, candidate_index_from_parts
 
 TOLERANCE = 1e-4
 HALF = TOLERANCE / 2

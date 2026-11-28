@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from binpack3d.generators import ItemGenerator, UniformGenerator
+from binpack3d.env.generators import ItemGenerator, UniformGenerator
 
 
 def _rng(seed: int) -> torch.Generator:

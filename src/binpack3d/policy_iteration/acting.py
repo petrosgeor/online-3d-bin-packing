@@ -4,9 +4,9 @@ import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
-from binpack3d.afterstates import candidate_afterstates
-from binpack3d.env import Observation
-from binpack3d.value import ValueNetwork
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.environment import Observation
+from binpack3d.policy_iteration.value import ValueNetwork
 
 
 def one_step_scores(

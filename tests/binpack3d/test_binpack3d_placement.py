@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from binpack3d.placement import append_item, place_boxes
+from binpack3d.env.placement import append_item, place_boxes
 
 BOX_A = (0.0, 0.0, 0.0, 0.3, 0.2, 0.1)
 BOX_B = (0.3, 0.0, 0.0, 0.5, 0.2, 0.2)

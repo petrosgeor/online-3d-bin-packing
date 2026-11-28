@@ -3,9 +3,9 @@
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
-from binpack3d.env import Observation
-from binpack3d.indexing import candidate_parts_from_index
-from binpack3d.placement import append_item, place_boxes, unknown_item
+from binpack3d.env.environment import Observation
+from binpack3d.env.indexing import candidate_parts_from_index
+from binpack3d.env.placement import append_item, place_boxes, unknown_item
 
 
 def candidate_afterstates(

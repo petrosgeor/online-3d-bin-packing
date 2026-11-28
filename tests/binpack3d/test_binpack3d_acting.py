@@ -6,12 +6,12 @@ import pytest
 import torch
 from helpers3d import random_valid_actions
 
-from binpack3d.acting import greedy_actions, one_step_scores
-from binpack3d.afterstates import candidate_afterstates
-from binpack3d.collection import collect_rollout
-from binpack3d.env import BinPackingEnv, Observation
-from binpack3d.generators import UniformGenerator
-from binpack3d.value import ValueNetwork
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.environment import BinPackingEnv, Observation
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
+from binpack3d.policy_iteration.collection import collect_rollout
+from binpack3d.policy_iteration.value import ValueNetwork
 
 BINS = 4
 MAX_ITEMS = 8

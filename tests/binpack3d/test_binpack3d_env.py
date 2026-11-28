@@ -7,10 +7,10 @@ import torch
 from helpers3d import FixedGenerator, first_valid_actions, random_valid_actions
 from torch import Tensor
 
-from binpack3d.candidates import snap_to_lattice
-from binpack3d.env import BinPackingEnv, Observation, sequence_rng
-from binpack3d.generators import UniformGenerator
-from binpack3d.indexing import candidate_index_from_parts
+from binpack3d.env.candidates import snap_to_lattice
+from binpack3d.env.environment import BinPackingEnv, Observation, sequence_rng
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.indexing import candidate_index_from_parts
 
 TOLERANCE = 1e-4
 HALF = TOLERANCE / 2

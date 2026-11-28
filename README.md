@@ -39,7 +39,9 @@ For a given seed, bin b's j-th episode always gets the same item sequence, whate
 
 ## binpack3d
 
-A second package in the same repository: 3D online bin packing with continuous sizes. Boxes with float sides, in metres, go into one bin of X x Y x Z. The state is the list of placed boxes, not a grid, so its memory does not depend on a spatial resolution. Only the environment exists so far; there is no learning code for it yet.
+A second package in the same repository: 3D online bin packing with continuous sizes. Boxes with float sides, in metres, go into one bin of X x Y x Z. The state is the list of placed boxes, not a grid, so its memory does not depend on a spatial resolution.
+
+The package has the same three parts as `binpack2d`: `env/` (the environment, candidate generation, placement and afterstates), `policies/` (the policy type) and `policy_iteration/` (the value network, acting, collection and fitting). The training loop and evaluation are not written yet.
 
 Rules of the environment:
 

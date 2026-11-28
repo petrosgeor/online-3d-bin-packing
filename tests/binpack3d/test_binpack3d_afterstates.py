@@ -4,10 +4,10 @@ import pytest
 import torch
 from helpers3d import random_valid_actions
 
-from binpack3d.afterstates import candidate_afterstates
-from binpack3d.env import BinPackingEnv, Observation
-from binpack3d.generators import UniformGenerator
-from binpack3d.indexing import candidate_parts_from_index
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.environment import BinPackingEnv, Observation
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.indexing import candidate_parts_from_index
 
 BINS = 4
 MAX_ITEMS = 8

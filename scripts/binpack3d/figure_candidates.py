@@ -1,7 +1,8 @@
 """Draw the figure that explains how candidate placements are generated.
 
-Run with ``uv run python scripts/figure_candidates.py`` (add ``--out <path>`` to
-choose the file; the suffix picks the format, e.g. ``.pdf`` or ``.png``).
+Run with ``uv run python scripts/binpack3d/figure_candidates.py`` (add
+``--out <path>`` to choose the file; the suffix picks the format, e.g.
+``.pdf`` or ``.png``).
 
 The state is reached with three real environment steps: boxes A, B and C are
 placed. The figure follows one item at one point, in three steps:
@@ -12,7 +13,7 @@ placed. The figure follows one item at one point, in three steps:
    Each landing is drawn as a vertical cut through the middle of the
    footprint, seen from the front.
 
-Every number drawn comes from the stage functions of ``binpack3d.candidates``.
+Every number drawn comes from the stage functions of ``binpack3d.env.candidates``.
 Before drawing, the script checks the facts the figure shows and raises if one
 fails.
 """
