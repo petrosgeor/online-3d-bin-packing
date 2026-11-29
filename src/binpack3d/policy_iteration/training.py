@@ -3,8 +3,18 @@
 import torch
 from jaxtyping import Float32, Int64
 from torch import Tensor
+from torch.utils.tensorboard import SummaryWriter
 
-from binpack3d.policy_iteration.collection import ValueDataset
+from binpack3d.env.candidates import snap_to_lattice
+from binpack3d.env.environment import BinPackingEnv, Observation
+from binpack3d.evaluation import EvaluationSet, evaluate
+from binpack3d.policies import Policy
+from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
+from binpack3d.policy_iteration.collection import (
+    ValueDataset,
+    collect_rollout,
+    value_dataset,
+)
 from binpack3d.policy_iteration.value import ValueNetwork
 
 
@@ -73,3 +83,142 @@ def fit_value(
         squared_error_sum += squared_error.detach().sum()
 
     return float(squared_error_sum / N)
+
+
+def train(
+    network: ValueNetwork,
+    optimizer: torch.optim.Optimizer,
+    env: BinPackingEnv,
+    eval_set: EvaluationSet,
+    rounds: int,
+    steps_per_bin: int,
+    batch_size: int,
+    eval_every: int,
+    chunk_size: int,
+    generator: torch.Generator,
+    writer: SummaryWriter,
+) -> None:
+    """Run rounds of collecting with the greedy policy and fitting the network.
+
+    Each round's data is used in that round only.
+
+    Args:
+        network: the value network, updated in place. It must be on ``env``'s
+            device and match ``env``'s lookahead and selection window.
+        optimizer: the optimizer holding ``network``'s parameters.
+        env: the training environment.
+        eval_set: the fixed item sequences the policy is evaluated on.
+        rounds: the number of rounds.
+        steps_per_bin: the number of steps each bin plays per round.
+        batch_size: the number of samples per minibatch.
+        eval_every: evaluate at the start of every round whose index is a
+            multiple of this, starting with round 0. The final network is
+            always evaluated after the last round, at index ``rounds``.
+        chunk_size: the number of afterstates the network scores in one call
+            when acting. Peak GPU memory grows with it.
+        generator: a CPU random generator for the order of the samples.
+        writer: receives ``train/loss``, ``train/target_mean``,
+            ``train/target_variance`` and (when at least one episode ends)
+            ``train/full_list`` every round, plus ``eval/fill`` and
+            ``eval/full_list`` on evaluation rounds.
+
+    Raises:
+        ValueError: if any count or size is less than 1, or if ``network`` and
+            ``env`` differ in lookahead, selection window or device.
+    """
+    for name, value in (
+        ("rounds", rounds),
+        ("steps_per_bin", steps_per_bin),
+        ("batch_size", batch_size),
+        ("eval_every", eval_every),
+        ("chunk_size", chunk_size),
+    ):
+        if value < 1:
+            raise ValueError(f"{name} must be at least 1, got {value}")
+    if network.lookahead != env.lookahead:
+        raise ValueError(
+            f"network has lookahead {network.lookahead}, env has {env.lookahead}"
+        )
+    if network.selection_window != env.selection_window:
+        raise ValueError(
+            f"network has selection_window {network.selection_window}, "
+            f"env has {env.selection_window}"
+        )
+    network_device = next(network.parameters()).device
+    if network_device != env.bin_size.device:
+        raise ValueError(
+            f"network is on device {network_device}, env is on {env.bin_size.device}"
+        )
+
+    # Snap eval_set's bin sides onto its own lattice on env's device, matching
+    # evaluation_env, so scoring stays exact if eval_set uses another bin size.
+    eval_bin_size: Float32[Tensor, " 3"] = snap_to_lattice(
+        torch.tensor(eval_set.bin_size, dtype=torch.float32, device=network_device),
+        eval_set.tolerance,
+    )
+
+    def greedy_policy(bin_size: Float32[Tensor, " 3"]) -> Policy:
+        def policy(obs: Observation) -> Int64[Tensor, " B"]:
+            # Reads the network as it is now, so it follows every update.
+            scores = one_step_scores(
+                network, obs, env.selection_window, bin_size, chunk_size
+            )
+            return greedy_actions(scores)
+
+        return policy
+
+    train_policy = greedy_policy(env.bin_size)
+    eval_policy = greedy_policy(eval_bin_size)
+
+    def log_evaluation(index: int) -> None:
+        result = evaluate(
+            eval_set,
+            eval_policy,
+            env.lookahead,
+            env.selection_window,
+            network_device,
+        )
+        writer.add_scalar("eval/fill", float(result.fill.mean()), index)
+        writer.add_scalar(
+            "eval/full_list", float(result.full_list.float().mean()), index
+        )
+
+    for round_index in range(rounds):
+        # Evaluate the policy that is about to collect this round's data.
+        if round_index % eval_every == 0:
+            log_evaluation(round_index)
+
+        # Collect one rollout of steps_per_bin steps per bin.
+        rollout = collect_rollout(env, train_policy, steps_per_bin)
+
+        # Value of each bin's last afterstate under the collecting network,
+        # computed before the fit changes the weights.
+        with torch.no_grad():
+            last_value: Float32[Tensor, " B"] = network(
+                rollout.boxes[-1].to(network_device),
+                rollout.count[-1].to(network_device),
+                rollout.items[-1].to(network_device),
+                env.bin_size,
+            ).to(rollout.reward.device)
+
+        # Targets, then one pass of fitting.
+        dataset = value_dataset(rollout, last_value)
+        loss = fit_value(
+            network, optimizer, dataset, env.bin_size, batch_size, generator
+        )
+
+        writer.add_scalar("train/loss", loss, round_index)
+        writer.add_scalar(
+            "train/target_mean", float(dataset.target.mean()), round_index
+        )
+        writer.add_scalar(
+            "train/target_variance", float(dataset.target.var()), round_index
+        )
+        if rollout.done.any():
+            full_list_share = float(
+                (rollout.count[rollout.done] == env.max_items).float().mean()
+            )
+            writer.add_scalar("train/full_list", full_list_share, round_index)
+
+    # Evaluate the network produced by the last fit.
+    log_evaluation(rounds)
