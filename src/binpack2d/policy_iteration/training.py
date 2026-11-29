@@ -1,5 +1,7 @@
 """Training the value network: rounds of collecting data and fitting to it."""
 
+from pathlib import Path
+
 import torch
 from jaxtyping import Float32, Int64
 from torch import Tensor
@@ -83,6 +85,8 @@ def train(
     chunk_size: int,
     generator: torch.Generator,
     writer: SummaryWriter,
+    checkpoint_dir: Path | None = None,
+    save_every: int | None = None,
 ) -> None:
     """Run rounds of collecting with the greedy policy and fitting the network.
 
@@ -106,10 +110,16 @@ def train(
         writer: receives ``train/loss``, ``train/target_mean`` and
             ``train/target_variance`` every round, and ``eval/fill`` on
             evaluation rounds.
+        checkpoint_dir: if given, save weights here every ``save_every``
+            completed rounds as ``network_round_<r>.pt`` and ``network.pt``
+            (always the latest), plus ``network.pt`` after the final round.
+        save_every: how often (in completed rounds) to save weights when
+            ``checkpoint_dir`` is given. Defaults to ``eval_every``.
 
     Raises:
-        ValueError: if ``rounds``, ``eval_every`` or ``chunk_size`` is less
-            than 1, or if ``network`` and ``env`` differ in lookahead.
+        ValueError: if ``rounds``, ``eval_every``, ``chunk_size`` or
+            ``save_every`` is less than 1, or if ``network`` and ``env``
+            differ in lookahead.
     """
     if rounds < 1:
         raise ValueError(f"rounds must be at least 1, got {rounds}")
@@ -117,10 +127,13 @@ def train(
         raise ValueError(f"eval_every must be at least 1, got {eval_every}")
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
+    if save_every is not None and save_every < 1:
+        raise ValueError(f"save_every must be at least 1, got {save_every}")
     if network.lookahead != env.lookahead:
         raise ValueError(
             f"network has lookahead {network.lookahead}, env has {env.lookahead}"
         )
+    effective_save_every = eval_every if save_every is None else save_every
     network_device = next(network.parameters()).device
 
     def policy(obs: Observation) -> Int64[Tensor, "B 3"]:
@@ -161,5 +174,13 @@ def train(
             "train/target_variance", float(dataset.target.var()), round_index
         )
 
+        completed_rounds = round_index + 1
+        if checkpoint_dir is not None and completed_rounds % effective_save_every == 0:
+            state = network.state_dict()
+            torch.save(state, checkpoint_dir / f"network_round_{completed_rounds}.pt")
+            torch.save(state, checkpoint_dir / "network.pt")
+
     # Evaluate the network produced by the last fit.
     log_evaluation(rounds)
+    if checkpoint_dir is not None and rounds % effective_save_every != 0:
+        torch.save(network.state_dict(), checkpoint_dir / "network.pt")
