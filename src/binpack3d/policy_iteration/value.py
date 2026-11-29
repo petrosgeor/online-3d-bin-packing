@@ -17,6 +17,7 @@ class AfterstateTokens(nn.Module):
         if not 1 <= selection_window <= lookahead:
             raise ValueError("selection_window must be in 1..lookahead")
         self.lookahead = lookahead
+        self.selection_window = selection_window
 
         self.packed_boxes_projection = nn.Linear(6, width)
         self.lookahead_items_projection = nn.Linear(3, width)
@@ -120,6 +121,8 @@ class ValueNetwork(nn.Module):
     ) -> None:
         super().__init__()
         self.tokens = AfterstateTokens(lookahead, selection_window, width)
+        self.lookahead = lookahead
+        self.selection_window = selection_window
 
         # Each layer normalizes before its attention and feed-forward parts
         # (norm_first), so one more normalization follows the last layer.

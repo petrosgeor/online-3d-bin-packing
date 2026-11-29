@@ -249,3 +249,11 @@ def test_every_parameter_gets_a_gradient() -> None:
     for name, parameter in model.named_parameters():
         assert parameter.grad is not None, name
         assert parameter.grad.abs().sum() > 0, name
+
+
+def test_network_exposes_lookahead_and_selection_window() -> None:
+    model = ValueNetwork(lookahead=4, selection_window=2, width=WIDTH)
+    assert model.lookahead == 4
+    assert model.selection_window == 2
+    assert model.tokens.lookahead == 4
+    assert model.tokens.selection_window == 2
