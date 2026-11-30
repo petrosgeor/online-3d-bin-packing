@@ -54,5 +54,8 @@ venvPath = "."
 venv = ".venv"
 
 [tool.pytest.ini_options]
+# Look for tests only here: scripts/binpack3d/fit_test.py matches pytest's
+# *_test.py pattern, and importing it runs the whole fit test.
+testpaths = ["tests"]
 # Check every jaxtyping annotation in both packages at runtime while testing.
 addopts = "--jaxtyping-packages=binpack2d,binpack3d,beartype.beartype"
