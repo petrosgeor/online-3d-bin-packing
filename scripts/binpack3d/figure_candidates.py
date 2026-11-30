@@ -428,6 +428,6 @@ def main(out: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--out", type=Path, default=Path("figures/candidate_generation.pdf")
+        "--out", type=Path, default=Path("figures/binpack3d/candidate_generation.pdf")
     )
     main(parser.parse_args().out)

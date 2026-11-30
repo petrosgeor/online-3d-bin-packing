@@ -3,11 +3,11 @@
 Run with ``uv run python scripts/binpack2d/compare.py --run-name <name>``.
 Reads ``eval/fill`` and ``network.pt`` from ``runs/<name>/``, evaluates
 ``random_actions`` on the same fixed evaluation set, prints paired metrics,
-and writes two figures to ``figures/``:
+and writes two figures to ``figures/binpack2d/<name>/``:
 
-1. ``binpack2d_learning_curve.{png,pdf}``: ``eval/fill`` across training rounds
+1. ``learning_curve.{png,pdf}``: ``eval/fill`` across training rounds
    against the uniformly random baseline.
-2. ``binpack2d_episodes.{png,pdf}``: side-by-side final packings of paired
+2. ``episodes.{png,pdf}``: side-by-side final packings of paired
    evaluation episodes under the random and learned policies.
 """
 
@@ -175,7 +175,7 @@ def plot_learning_curve(
     fig.tight_layout()
     for suffix in ("png", "pdf"):
         fig.savefig(
-            out_dir / f"binpack2d_learning_curve.{suffix}",
+            out_dir / f"learning_curve.{suffix}",
             dpi=200,
             bbox_inches="tight",
         )
@@ -257,7 +257,7 @@ def plot_episode_comparison(
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.975))
     for suffix in ("png", "pdf"):
         fig.savefig(
-            out_dir / f"binpack2d_episodes.{suffix}",
+            out_dir / f"episodes.{suffix}",
             dpi=200,
             bbox_inches="tight",
         )
@@ -270,7 +270,7 @@ def main(
     selection_window: int,
     num_episodes: int,
     random_seed: int,
-    out_dir: Path,
+    out_dir: Path | None,
 ) -> None:
     """Evaluate a trained run against random_actions and save both figures."""
     if num_episodes < 1:
@@ -281,7 +281,10 @@ def main(
     if not weights_path.is_file():
         raise FileNotFoundError(f"weights not found at {weights_path}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = (
+        out_dir if out_dir is not None else Path("figures/binpack2d") / run_name
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     eval_set = EvaluationSet(
@@ -345,7 +348,7 @@ def main(
         random_std,
         lookahead,
         selection_window,
-        out_dir,
+        target_dir,
     )
 
     # Figure 2: paired episode packings.
@@ -355,8 +358,10 @@ def main(
     learned_episodes = record_episodes(
         eval_set, learned_policy, num_episodes, lookahead, selection_window, device
     )
-    plot_episode_comparison(random_episodes, learned_episodes, HEIGHT, WIDTH, out_dir)
-    print(f"Saved figures to {out_dir}/")
+    plot_episode_comparison(
+        random_episodes, learned_episodes, HEIGHT, WIDTH, target_dir
+    )
+    print(f"Saved figures to {target_dir}/")
 
 
 if __name__ == "__main__":
@@ -366,7 +371,7 @@ if __name__ == "__main__":
     parser.add_argument("--selection-window", type=int, default=SELECTION_WINDOW)
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--random-seed", type=int, default=0)
-    parser.add_argument("--out-dir", type=Path, default=Path("figures"))
+    parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
     main(
         args.run_name,
