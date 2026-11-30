@@ -1,5 +1,7 @@
 """Training the value network: rounds of collecting data and fitting to it."""
 
+from pathlib import Path
+
 import torch
 from jaxtyping import Float32, Int64
 from torch import Tensor
@@ -97,6 +99,8 @@ def train(
     chunk_size: int,
     generator: torch.Generator,
     writer: SummaryWriter,
+    checkpoint_dir: Path | None = None,
+    save_every: int | None = None,
 ) -> None:
     """Run rounds of collecting with the greedy policy and fitting the network.
 
@@ -121,6 +125,14 @@ def train(
             ``train/target_variance`` and (when at least one episode ends)
             ``train/full_list`` every round, plus ``eval/fill`` and
             ``eval/full_list`` on evaluation rounds.
+        checkpoint_dir: an existing directory. If given, the network's weights
+            are saved here after every ``save_every`` completed rounds, as
+            ``network_round_<r>.pt`` and ``network.pt``, so ``network.pt`` is
+            always the latest. After the last round ``network.pt`` holds the
+            final weights. Only the weights are saved, not the optimizer.
+        save_every: how often, in completed rounds, to save the weights when
+            ``checkpoint_dir`` is given. Defaults to ``eval_every``, so each
+            saved network is one that was also evaluated.
 
     Raises:
         ValueError: if any count or size is less than 1, or if ``network`` and
@@ -135,6 +147,9 @@ def train(
     ):
         if value < 1:
             raise ValueError(f"{name} must be at least 1, got {value}")
+    if save_every is not None and save_every < 1:
+        raise ValueError(f"save_every must be at least 1, got {save_every}")
+    rounds_per_save = eval_every if save_every is None else save_every
     if network.lookahead != env.lookahead:
         raise ValueError(
             f"network has lookahead {network.lookahead}, env has {env.lookahead}"
@@ -220,5 +235,16 @@ def train(
             )
             writer.add_scalar("train/full_list", full_list_share, round_index)
 
+        # Save the weights after every rounds_per_save completed rounds.
+        completed_rounds = round_index + 1
+        if checkpoint_dir is not None and completed_rounds % rounds_per_save == 0:
+            weights = network.state_dict()
+            torch.save(weights, checkpoint_dir / f"network_round_{completed_rounds}.pt")
+            torch.save(weights, checkpoint_dir / "network.pt")
+
     # Evaluate the network produced by the last fit.
     log_evaluation(rounds)
+
+    # Make network.pt the final weights if the last round was not a save round.
+    if checkpoint_dir is not None and rounds % rounds_per_save != 0:
+        torch.save(network.state_dict(), checkpoint_dir / "network.pt")
