@@ -35,6 +35,12 @@ MAX_ITEMS = 120
 LOOKAHEAD = 3
 SELECTION_WINDOW = 1
 
+# Value network. The feed-forward width is 2 * WIDTH and there are 4 heads, so
+# --width and --layers alone set the size.
+WIDTH = 64
+LAYERS = 2
+NUM_HEADS = 4
+
 # Collection and fitting.
 BINS = 32
 STEPS_PER_BIN = 400
@@ -77,6 +83,8 @@ def write_config(
     rounds: int,
     lookahead: int,
     selection_window: int,
+    width: int,
+    layers: int,
     device: str,
 ) -> None:
     """Write ``config.json``: every setting of the run and the code it ran."""
@@ -94,6 +102,10 @@ def write_config(
         "max_items": MAX_ITEMS,
         "lookahead": lookahead,
         "selection_window": selection_window,
+        "width": width,
+        "layers": layers,
+        "num_heads": NUM_HEADS,
+        "feedforward_width": 2 * width,
         "bins": BINS,
         "steps_per_bin": STEPS_PER_BIN,
         "batch_size": BATCH_SIZE,
@@ -115,6 +127,8 @@ def main(
     rounds: int,
     lookahead: int,
     selection_window: int,
+    width: int,
+    layers: int,
 ) -> None:
     """Build everything from the constants, train, and save the weights.
 
@@ -124,6 +138,8 @@ def main(
         rounds: the number of training rounds.
         lookahead: number of visible items ``k``.
         selection_window: number of selectable items ``m`` (``1 <= m <= k``).
+        width: token width ``D`` of the value network.
+        layers: number of encoder layers of the value network.
 
     Raises:
         FileExistsError: if ``runs/binpack3d/<run_name>`` already exists.
@@ -131,7 +147,9 @@ def main(
     run_dir = Path("runs") / "binpack3d" / run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    write_config(run_dir, run_name, rounds, lookahead, selection_window, device)
+    write_config(
+        run_dir, run_name, rounds, lookahead, selection_window, width, layers, device
+    )
 
     generator = UniformGenerator(min_size=MIN_SIZE, max_size=MAX_SIZE)
     env = BinPackingEnv(
@@ -155,7 +173,14 @@ def main(
 
     # Seeds the network's initial weights.
     torch.manual_seed(TRAIN_SEED)
-    network = ValueNetwork(lookahead, selection_window).to(device)
+    network = ValueNetwork(
+        lookahead,
+        selection_window,
+        width=width,
+        num_layers=layers,
+        num_heads=NUM_HEADS,
+        feedforward_width=2 * width,
+    ).to(device)
     optimizer = torch.optim.Adam(network.parameters(), lr=LEARNING_RATE)
 
     writer = SummaryWriter(str(run_dir))
@@ -190,5 +215,14 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=ROUNDS)
     parser.add_argument("--lookahead", type=int, default=LOOKAHEAD)
     parser.add_argument("--selection-window", type=int, default=SELECTION_WINDOW)
+    parser.add_argument("--width", type=int, default=WIDTH)
+    parser.add_argument("--layers", type=int, default=LAYERS)
     args = parser.parse_args()
-    main(args.run_name, args.rounds, args.lookahead, args.selection_window)
+    main(
+        args.run_name,
+        args.rounds,
+        args.lookahead,
+        args.selection_window,
+        args.width,
+        args.layers,
+    )
