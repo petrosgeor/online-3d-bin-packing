@@ -1,12 +1,15 @@
 """Train a value network on 30x30 bins with uniform items of sides 2 to 6.
 
 Run with ``uv run python scripts/binpack2d/train.py --run-name <name>``. The settings
-are the constants below. Logs and the trained weights go to
-``runs/<name>/``.
+are the constants below. Logs, the trained weights and
+``config.json`` (every setting and the git commit) go to ``runs/binpack2d/<name>/``.
 """
 
 import argparse
+import json
+import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -48,6 +51,59 @@ TRAIN_SEED = 0
 EVAL_SEED = 1_000_000
 
 
+def git_commit() -> tuple[str, bool]:
+    """Return the current commit hash and whether tracked files have changes."""
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    changes = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return commit, changes != ""
+
+
+def write_config(
+    run_dir: Path,
+    run_name: str,
+    rounds: int,
+    lookahead: int,
+    selection_window: int,
+    device: str,
+) -> None:
+    """Write ``config.json``: every setting of the run and the code it ran."""
+    commit, uncommitted_changes = git_commit()
+    config = {
+        "package": "binpack2d",
+        "run_name": run_name,
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "git_commit": commit,
+        "uncommitted_changes": uncommitted_changes,
+        "device": device,
+        "height": HEIGHT,
+        "width": WIDTH,
+        "min_size": MIN_SIZE,
+        "max_size": MAX_SIZE,
+        "lookahead": lookahead,
+        "selection_window": selection_window,
+        "bins": BINS,
+        "steps_per_bin": STEPS_PER_BIN,
+        "batch_size": BATCH_SIZE,
+        "learning_rate": LEARNING_RATE,
+        "rounds": rounds,
+        "eval_bins": EVAL_BINS,
+        "eval_episodes_per_bin": EVAL_EPISODES_PER_BIN,
+        "eval_every": EVAL_EVERY,
+        "save_every": SAVE_EVERY,
+        "score_chunk": SCORE_CHUNK,
+        "train_seed": TRAIN_SEED,
+        "eval_seed": EVAL_SEED,
+    }
+    (run_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+
 def main(
     run_name: str,
     rounds: int,
@@ -57,18 +113,19 @@ def main(
     """Build everything from the constants, train, and save the weights.
 
     Args:
-        run_name: the name of the directory under ``runs/``. It must not
-            exist yet.
+        run_name: the name of the directory under ``runs/binpack2d/``. It may
+            contain slashes (``<experiment>/<run>``). It must not exist yet.
         rounds: the number of training rounds.
         lookahead: number of visible items ``k``.
         selection_window: number of selectable items ``m`` (``1 <= m <= k``).
 
     Raises:
-        FileExistsError: if ``runs/<run_name>`` already exists.
+        FileExistsError: if ``runs/binpack2d/<run_name>`` already exists.
     """
-    run_dir = Path("runs") / run_name
+    run_dir = Path("runs") / "binpack2d" / run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    write_config(run_dir, run_name, rounds, lookahead, selection_window, device)
 
     generator = UniformGenerator(min_size=MIN_SIZE, max_size=MAX_SIZE)
     env = BinPackingEnv(

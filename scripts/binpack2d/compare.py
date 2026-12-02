@@ -1,7 +1,7 @@
 """Compare a trained 2D value network against the uniformly random baseline.
 
 Run with ``uv run python scripts/binpack2d/compare.py --run-name <name>``.
-Reads ``eval/fill`` and ``network.pt`` from ``runs/<name>/``, evaluates
+Reads ``eval/fill`` and ``network.pt`` from ``runs/binpack2d/<name>/``, evaluates
 ``random_actions`` on the same fixed evaluation set, prints paired metrics,
 and writes two figures to ``figures/binpack2d/<name>/``:
 
@@ -276,7 +276,7 @@ def main(
     if num_episodes < 1:
         raise ValueError(f"num_episodes must be at least 1, got {num_episodes}")
 
-    run_dir = Path("runs") / run_name
+    run_dir = Path("runs") / "binpack2d" / run_name
     weights_path = run_dir / "network.pt"
     if not weights_path.is_file():
         raise FileNotFoundError(f"weights not found at {weights_path}")
