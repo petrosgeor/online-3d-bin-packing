@@ -9,7 +9,11 @@ from binpack3d.env.candidates import (
     snap_to_lattice,
 )
 from binpack3d.env.environment import BinPackingEnv, Observation
-from binpack3d.env.generators import ItemGenerator, UniformGenerator
+from binpack3d.env.generators import (
+    ConstantGenerator,
+    ItemGenerator,
+    UniformGenerator,
+)
 from binpack3d.env.indexing import (
     candidate_count,
     candidate_index_from_parts,
@@ -19,6 +23,7 @@ from binpack3d.env.placement import append_item, place_boxes
 
 __all__ = [
     "BinPackingEnv",
+    "ConstantGenerator",
     "ItemGenerator",
     "Observation",
     "UniformGenerator",

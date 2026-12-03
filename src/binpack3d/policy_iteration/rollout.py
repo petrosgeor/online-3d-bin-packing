@@ -88,44 +88,46 @@ def rollout_scores(
     bin_size: Float32[Tensor, " 3"],
     tolerance: float,
     item_generator: ItemGenerator,
-    horizon: int,
+    depth: int,
     num_samples: int,
     rng: torch.Generator,
     score_chunk: int,
     rollout_chunk: int = 256,
     top_k: int | None = None,
 ) -> Float32[Tensor, "B C"]:
-    """Score candidates with ``horizon``-step Monte Carlo truncated rollout.
+    """Score candidates with Monte Carlo truncated rollout of depth ``H = depth``.
 
     For each searched candidate ``a`` at state ``s``:
 
         Q_H(s, a) = r_0 + (1 / M) * sum_{j=1}^M [
-            sum_{tau=1}^{H-1} r_tau^(j) + V(x_{H-1}^(j))
+            sum_{tau=1}^{H} r_tau^(j) + V(x_H^(j))
         ]
 
     Candidate ``a`` is placed at step 0 via ``candidate_afterstates``. For each
-    rollout step ``tau = 1 .. H - 1``, an imagined arriving item is drawn from
+    rollout step ``tau = 1 .. H``, an imagined arriving item is drawn from
     ``item_generator`` (shared across every candidate of the same bin as Common
     Random Numbers), appended to the lookahead window, and placed using
     ``base_policy``. A simulated trajectory that has no legal placement stops
     early with zero remaining return (no leaf value is added). Still-alive
-    trajectories after step ``H - 1`` receive ``network(leaf)``.
+    trajectories after step ``H`` receive ``network(leaf)``.
 
-    When ``horizon == 1``, returns ``one_step_scores`` directly (``base_policy``,
+    When ``depth == 0``, returns ``one_step_scores`` directly (``base_policy``,
     ``num_samples``, ``rng`` and ``top_k`` are unused). When ``top_k`` is given
-    for ``horizon >= 2``, only the top ``top_k`` valid candidates per bin
+    for ``depth >= 1``, only the top ``top_k`` valid candidates per bin
     (ranked by one-step score) are rolled out; every other entry is ``-inf``.
 
     Runs without gradients. ``network`` and ``bin_size`` must be on the device
     of ``obs``. ``rng`` must be a CPU ``torch.Generator``.
 
     Raises:
-        ValueError: if any count, chunk size or tolerance is invalid, or if
+        ValueError: if ``depth`` is negative, if any count, chunk size or
+            tolerance is invalid, or if
             ``selection_window`` is not in ``1 .. k``.
     """
     k = obs.items.shape[1]
+    if depth < 0:
+        raise ValueError(f"depth must be at least 0, got {depth}")
     for name, value in (
-        ("horizon", horizon),
         ("num_samples", num_samples),
         ("score_chunk", score_chunk),
         ("rollout_chunk", rollout_chunk),
@@ -141,7 +143,7 @@ def rollout_scores(
             f"selection_window must be in 1..lookahead ({k}), got {selection_window}"
         )
 
-    if horizon == 1:
+    if depth == 0:
         return one_step_scores(network, obs, selection_window, bin_size, score_chunk)
 
     device = obs.valid.device
@@ -166,9 +168,9 @@ def rollout_scores(
         bin_index: Int64[Tensor, " N"] = pairs[:, 0]
         candidate_index: Int64[Tensor, " N"] = pairs[:, 1]
 
-        # 2. Draw M arrival sequences of length H - 1 per bin (Common Random Numbers).
+        # 2. Draw M arrival sequences of length H per bin (Common Random Numbers).
         arrivals: Float32[Tensor, "B M S 3"] = _sample_arrivals(
-            item_generator, B, M, horizon - 1, tolerance, device, rng
+            item_generator, B, M, depth, tolerance, device, rng
         )
 
         # 3. Simulate the N * M trajectories in outer chunks to bound GPU memory
@@ -197,8 +199,8 @@ def rollout_scores(
             chunk_return: Float32[Tensor, " chunk"] = reward_0.clone()
             alive_slots: Int64[Tensor, " A"] = torch.arange(end - start, device=device)
 
-            # Steps tau = 1 .. H - 1: reveal an imagined arrival and act with base_policy.
-            for step in range(horizon - 1):
+            # Steps tau = 1 .. H: reveal an imagined arrival and act with base_policy.
+            for step in range(depth):
                 if len(alive_slots) == 0:
                     break
 
@@ -248,7 +250,7 @@ def rollout_scores(
                 )
                 chunk_return[alive_slots] += reward_step
 
-            # Leaf value for trajectories that stayed alive through step H - 1.
+            # Leaf value for trajectories that stayed alive through step H.
             if len(alive_slots) > 0:
                 leaf_values: Float32[Tensor, " A"] = _score_leaves(
                     network,

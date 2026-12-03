@@ -3,12 +3,13 @@
 import functools
 from pathlib import Path
 
+import pytest
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.environment import BinPackingEnv, Observation
-from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies.random import random_actions
 from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
@@ -258,7 +259,7 @@ def test_train_and_checkpoint_smoke(device: str, tmp_path: Path) -> None:
     assert result.full_list.dtype == torch.bool
 
 
-def test_rollout_scores_horizon_one_matches_one_step(device: str) -> None:
+def test_rollout_scores_depth_zero_matches_one_step(device: str) -> None:
     gen = UniformGenerator(min_size=0.1, max_size=0.4)
     env = BinPackingEnv(
         batch_size=3,
@@ -292,7 +293,7 @@ def test_rollout_scores_horizon_one_matches_one_step(device: str) -> None:
         bin_size=env.bin_size,
         tolerance=env.tolerance,
         item_generator=gen,
-        horizon=1,
+        depth=0,
         num_samples=2,
         rng=torch.Generator().manual_seed(0),
         score_chunk=64,
@@ -335,7 +336,7 @@ def test_rollout_scores_invariants(device: str) -> None:
             bin_size=env.bin_size,
             tolerance=env.tolerance,
             item_generator=gen,
-            horizon=3,
+            depth=2,
             num_samples=2,
             rng=torch.Generator().manual_seed(7),
             score_chunk=64,
@@ -388,7 +389,7 @@ def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
             one_step_scores(model, sim_obs, env.selection_window, env.bin_size, 64)
         )
 
-    h1 = rollout_scores(
+    d0 = rollout_scores(
         network=model,
         base_policy=base_policy,
         obs=obs,
@@ -396,12 +397,12 @@ def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
         bin_size=env.bin_size,
         tolerance=env.tolerance,
         item_generator=gen,
-        horizon=1,
+        depth=0,
         num_samples=2,
         rng=torch.Generator().manual_seed(0),
         score_chunk=64,
     )
-    h2 = rollout_scores(
+    d1 = rollout_scores(
         network=model,
         base_policy=base_policy,
         obs=obs,
@@ -409,7 +410,7 @@ def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
         bin_size=env.bin_size,
         tolerance=env.tolerance,
         item_generator=gen,
-        horizon=2,
+        depth=1,
         num_samples=2,
         rng=torch.Generator().manual_seed(0),
         score_chunk=64,
@@ -417,8 +418,54 @@ def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
 
     expected_reward = (0.35**3) / (0.5**3)
     assert torch.allclose(
-        h1[obs.valid], torch.full_like(h1[obs.valid], expected_reward + 10.0), atol=1e-4
+        d0[obs.valid], torch.full_like(d0[obs.valid], expected_reward + 10.0), atol=1e-4
     )
     assert torch.allclose(
-        h2[obs.valid], torch.full_like(h2[obs.valid], expected_reward), atol=1e-4
+        d1[obs.valid], torch.full_like(d1[obs.valid], expected_reward), atol=1e-4
     )
+
+
+def test_constant_generator_and_certainty_equivalence() -> None:
+    const = ConstantGenerator((0.25, 0.25, 0.25))
+    items = const.sample(4, torch.Generator().manual_seed(0))
+    assert items.shape == (4, 3)
+    assert items.dtype == torch.float32
+    assert (items == 0.25).all()
+    with pytest.raises(ValueError):
+        ConstantGenerator((0.25, 0.0, 0.25))
+
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=1,
+        generator=UniformGenerator(min_size=0.15, max_size=0.35),
+        seed=2,
+    )
+    obs = env.reset()
+    torch.manual_seed(0)
+    model = ValueNetwork(3, 1, width=16, feedforward_width=32)
+
+    def base_policy(sim_obs: Observation) -> torch.Tensor:
+        return greedy_actions(
+            one_step_scores(model, sim_obs, env.selection_window, env.bin_size, 64)
+        )
+
+    def run(seed: int) -> torch.Tensor:
+        return rollout_scores(
+            network=model,
+            base_policy=base_policy,
+            obs=obs,
+            selection_window=env.selection_window,
+            bin_size=env.bin_size,
+            tolerance=env.tolerance,
+            item_generator=const,
+            depth=2,
+            num_samples=1,
+            rng=torch.Generator().manual_seed(seed),
+            score_chunk=64,
+        )
+
+    # Certainty equivalence draws no randomness: the seed does not matter.
+    assert torch.equal(run(0), run(1))

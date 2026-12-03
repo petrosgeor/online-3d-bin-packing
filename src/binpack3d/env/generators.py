@@ -44,3 +44,28 @@ class UniformGenerator:
     ) -> Float32[Tensor, "num_items 3"]:
         unit = torch.rand(num_items, 3, generator=rng)  # uniform in [0, 1)
         return self.min_size + (self.max_size - self.min_size) * unit
+
+
+class ConstantGenerator:
+    """Every item has the same fixed sides ``(dx, dy, dz)`` in metres.
+
+    Used for certainty-equivalence rollouts, where unknown future arrivals are
+    replaced by their expected sides.
+    """
+
+    def __init__(self, item_size: tuple[float, float, float]) -> None:
+        if len(item_size) != 3 or any(side <= 0 for side in item_size):
+            raise ValueError(
+                f"item_size must have three positive sides, got {item_size}"
+            )
+        self.item_size = item_size
+
+    def sample(
+        self, num_items: int, rng: torch.Generator
+    ) -> Float32[Tensor, "num_items 3"]:
+        del rng  # no randomness
+        return (
+            torch.tensor(self.item_size, dtype=torch.float32)
+            .expand(num_items, 3)
+            .clone()
+        )

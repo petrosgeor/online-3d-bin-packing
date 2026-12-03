@@ -1,13 +1,19 @@
 """Evaluate Monte Carlo truncated rollout on a trained 3D value network (m = 1).
 
-Run with ``uv run python scripts/binpack3d/eval_rollout.py --horizon 2 --samples 1``.
+Run with ``uv run python scripts/binpack3d/eval_rollout.py --depth 1 --samples 1``.
 Reads model architecture, problem dimensions and evaluation set settings from
-``<run-dir>/config.json``.
+``<run-dir>/config.json``. Depth 0 is the one-step greedy policy. With
+``--certainty-equivalent``, every imagined arrival is the mean item, with sides
+``(min_size + max_size) / 2``; the real item sequences stay uniform. With
+``--out-dir``, the settings and the fill of every episode go to
+``<out-dir>/result.json`` once the evaluation has finished.
 """
 
 import argparse
 import json
+import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -16,7 +22,11 @@ from torch import Tensor
 
 from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import Observation
-from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.generators import (
+    ConstantGenerator,
+    ItemGenerator,
+    UniformGenerator,
+)
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
 from binpack3d.policy_iteration.rollout import rollout_scores
@@ -26,16 +36,41 @@ DEFAULT_RUN_DIR = Path("runs/binpack3d/m-ablation-k6/m1")
 ROLLOUT_CHUNK = 256
 
 
+def git_commit() -> tuple[str, bool]:
+    """Return the current commit hash and whether tracked files have changes."""
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    changes = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return commit, changes != ""
+
+
 def main(
     run_dir: Path,
     checkpoint: str,
-    horizon: int,
+    depth: int,
     samples: int,
+    certainty_equivalent: bool,
     top_k: int | None,
     rollout_seed: int,
     episodes_per_bin: int | None,
+    out_dir: Path | None,
 ) -> None:
     """Load a trained m = 1 value network and evaluate rollout on its eval set."""
+    if out_dir is not None and out_dir.exists():
+        raise FileExistsError(f"{out_dir} already exists")
+    if certainty_equivalent and samples != 1:
+        raise ValueError(
+            f"certainty equivalence is deterministic: use --samples 1, got {samples}"
+        )
+    started = datetime.now().isoformat(timespec="seconds")
+    commit, uncommitted_changes = git_commit()
+
     config = json.loads((run_dir / "config.json").read_text())
     selection_window = int(config["selection_window"])
     if selection_window != 1:
@@ -64,7 +99,17 @@ def main(
         )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    generator = UniformGenerator(float(config["min_size"]), float(config["max_size"]))
+    min_size = float(config["min_size"])
+    max_size = float(config["max_size"])
+    generator = UniformGenerator(min_size, max_size)
+    # Imagined arrivals: the mean item (certainty equivalence) or the real
+    # distribution (Monte Carlo).
+    rollout_generator: ItemGenerator = generator
+    if certainty_equivalent:
+        mean_side = (min_size + max_size) / 2
+        rollout_generator = ConstantGenerator((mean_side, mean_side, mean_side))
+    arrivals = "none" if depth == 0 else "ce" if certainty_equivalent else "mc"
+    samples_used = 0 if depth == 0 else samples
     eval_set = EvaluationSet(
         bin_size=bin_size,
         max_items=int(config["max_items"]),
@@ -109,8 +154,8 @@ def main(
             selection_window=selection_window,
             bin_size=eval_bin_size,
             tolerance=eval_set.tolerance,
-            item_generator=generator,
-            horizon=horizon,
+            item_generator=rollout_generator,
+            depth=depth,
             num_samples=samples,
             rng=rng,
             score_chunk=score_chunk,
@@ -127,37 +172,72 @@ def main(
     elapsed = time.perf_counter() - start
 
     top_k_label = "all" if top_k is None else str(top_k)
+    mean_fill = result.fill.mean().item()
     full_list_count = int(result.full_list.sum().item())
+    peak = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else None
     print(f"device: {device}")
     print(f"run: {run_dir / checkpoint}")
     print(
-        f"horizon: {horizon}, samples: {samples}, top_k: {top_k_label}, "
-        f"episodes: {eval_set.num_episodes}"
+        f"depth: {depth}, arrivals: {arrivals}, samples: {samples_used}, "
+        f"top_k: {top_k_label}, episodes: {eval_set.num_episodes}"
     )
-    print(f"mean fill: {result.fill.mean().item():.4f}")
+    print(f"mean fill: {mean_fill:.4f}")
     print(f"full list: {full_list_count}/{eval_set.num_episodes}")
     print(f"elapsed: {elapsed:.1f} s")
-    if device == "cuda":
-        peak = torch.cuda.max_memory_allocated() / 2**30
+    if peak is not None:
         print(f"peak GPU memory allocated: {peak:.2f} GiB")
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True)
+        record = {
+            "started": started,
+            "git_commit": commit,
+            "uncommitted_changes": uncommitted_changes,
+            "device": device,
+            "run_dir": str(run_dir),
+            "checkpoint": checkpoint,
+            "depth": depth,
+            "arrivals": arrivals,
+            "samples": samples_used,
+            "top_k": top_k,
+            "rollout_seed": rollout_seed,
+            "rollout_chunk": ROLLOUT_CHUNK,
+            "eval_seed": eval_set.seed,
+            "eval_bins": eval_set.num_bins,
+            "eval_episodes_per_bin": eval_set.episodes_per_bin,
+            "num_episodes": eval_set.num_episodes,
+            "mean_fill": mean_fill,
+            "full_list_count": full_list_count,
+            "elapsed_s": elapsed,
+            "peak_gpu_gib": peak,
+            # Entry j * eval_bins + b is bin b's episode j, the same sequence
+            # in every run, so runs can be compared episode by episode.
+            "fills": result.fill.tolist(),
+        }
+        (out_dir / "result.json").write_text(json.dumps(record, indent=2) + "\n")
+        print(f"wrote {out_dir / 'result.json'}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
     parser.add_argument("--checkpoint", default="network.pt")
-    parser.add_argument("--horizon", type=int, default=2)
+    parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--certainty-equivalent", action="store_true")
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--rollout-seed", type=int, default=0)
     parser.add_argument("--episodes-per-bin", type=int, default=None)
+    parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
     main(
         run_dir=args.run_dir,
         checkpoint=args.checkpoint,
-        horizon=args.horizon,
+        depth=args.depth,
         samples=args.samples,
+        certainty_equivalent=args.certainty_equivalent,
         top_k=args.top_k,
         rollout_seed=args.rollout_seed,
         episodes_per_bin=args.episodes_per_bin,
+        out_dir=args.out_dir,
     )
