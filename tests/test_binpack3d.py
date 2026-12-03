@@ -7,17 +7,18 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from binpack3d.env.afterstates import candidate_afterstates
-from binpack3d.env.environment import BinPackingEnv
+from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies.random import random_actions
-from binpack3d.policy_iteration.acting import one_step_scores
+from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
 from binpack3d.policy_iteration.collection import (
     Rollout,
     bootstrapped_targets,
     collect_rollout,
     value_dataset,
 )
+from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
 
@@ -255,3 +256,169 @@ def test_train_and_checkpoint_smoke(device: str, tmp_path: Path) -> None:
     result = evaluate(eval_set, policy, lookahead=3, device=device)
     assert ((result.fill > 0) & (result.fill <= 1)).all()
     assert result.full_list.dtype == torch.bool
+
+
+def test_rollout_scores_horizon_one_matches_one_step(device: str) -> None:
+    gen = UniformGenerator(min_size=0.1, max_size=0.4)
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=1,
+        generator=gen,
+        seed=0,
+        device=device,
+    )
+    rng = torch.Generator().manual_seed(0)
+    obs = env.reset()
+    for _ in range(2):
+        obs, _, _ = env.step(random_actions(obs, rng))
+
+    torch.manual_seed(0)
+    model = ValueNetwork(3, 1, width=16, feedforward_width=32).to(device)
+
+    def base_policy(sim_obs: Observation) -> torch.Tensor:
+        return greedy_actions(
+            one_step_scores(model, sim_obs, env.selection_window, env.bin_size, 64)
+        )
+
+    expected = one_step_scores(model, obs, env.selection_window, env.bin_size, 64)
+    actual = rollout_scores(
+        network=model,
+        base_policy=base_policy,
+        obs=obs,
+        selection_window=env.selection_window,
+        bin_size=env.bin_size,
+        tolerance=env.tolerance,
+        item_generator=gen,
+        horizon=1,
+        num_samples=2,
+        rng=torch.Generator().manual_seed(0),
+        score_chunk=64,
+    )
+    assert (actual[~obs.valid] == -torch.inf).all()
+    assert torch.allclose(actual[obs.valid], expected[obs.valid], atol=1e-5)
+
+
+def test_rollout_scores_invariants(device: str) -> None:
+    gen = UniformGenerator(min_size=0.15, max_size=0.35)
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=1,
+        generator=gen,
+        seed=1,
+        device=device,
+    )
+    rng = torch.Generator().manual_seed(1)
+    obs = env.reset()
+    for _ in range(2):
+        obs, _, _ = env.step(random_actions(obs, rng))
+
+    torch.manual_seed(0)
+    model = ValueNetwork(3, 1, width=16, feedforward_width=32).to(device)
+
+    def base_policy(sim_obs: Observation) -> torch.Tensor:
+        return greedy_actions(
+            one_step_scores(model, sim_obs, env.selection_window, env.bin_size, 64)
+        )
+
+    def run(rollout_chunk: int, top_k: int | None) -> torch.Tensor:
+        return rollout_scores(
+            network=model,
+            base_policy=base_policy,
+            obs=obs,
+            selection_window=env.selection_window,
+            bin_size=env.bin_size,
+            tolerance=env.tolerance,
+            item_generator=gen,
+            horizon=3,
+            num_samples=2,
+            rng=torch.Generator().manual_seed(7),
+            score_chunk=64,
+            rollout_chunk=rollout_chunk,
+            top_k=top_k,
+        )
+
+    chunked = run(rollout_chunk=3, top_k=None)
+    full = run(rollout_chunk=10_000, top_k=None)
+    repeat = run(rollout_chunk=10_000, top_k=None)
+    full_top_k = run(rollout_chunk=10_000, top_k=obs.valid.shape[1])
+    pruned = run(rollout_chunk=10_000, top_k=2)
+
+    # Chunk invariance and determinism.
+    assert (chunked[~obs.valid] == -torch.inf).all()
+    assert torch.allclose(chunked[obs.valid], full[obs.valid], atol=1e-5)
+    assert torch.equal(full, repeat)
+
+    # top_k >= C matches unpruned; small top_k keeps <= k valid entries with matching CRN scores.
+    assert torch.allclose(full_top_k[obs.valid], full[obs.valid], atol=1e-5)
+    kept = pruned.isfinite()
+    assert (kept <= obs.valid).all()
+    assert (kept.sum(dim=1) <= 2).all()
+    assert (kept.sum(dim=1) >= 1).all()
+    assert torch.allclose(pruned[kept], full[kept], atol=1e-5)
+
+
+def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
+    # Two 0.35 cubes cannot both fit in a 0.5 cube along any axis, so every
+    # trajectory dies at tau = 1 and must not add the leaf value bias (10.0).
+    gen = UniformGenerator(min_size=0.35, max_size=0.35)
+    env = BinPackingEnv(
+        batch_size=2,
+        bin_size=(0.5, 0.5, 0.5),
+        max_items=4,
+        lookahead=2,
+        selection_window=1,
+        generator=gen,
+        seed=0,
+    )
+    obs = env.reset()
+
+    model = ValueNetwork(2, 1, width=16, feedforward_width=32)
+    with torch.no_grad():
+        model.value_head.weight.zero_()
+        model.value_head.bias.fill_(10.0)
+
+    def base_policy(sim_obs: Observation) -> torch.Tensor:
+        return greedy_actions(
+            one_step_scores(model, sim_obs, env.selection_window, env.bin_size, 64)
+        )
+
+    h1 = rollout_scores(
+        network=model,
+        base_policy=base_policy,
+        obs=obs,
+        selection_window=1,
+        bin_size=env.bin_size,
+        tolerance=env.tolerance,
+        item_generator=gen,
+        horizon=1,
+        num_samples=2,
+        rng=torch.Generator().manual_seed(0),
+        score_chunk=64,
+    )
+    h2 = rollout_scores(
+        network=model,
+        base_policy=base_policy,
+        obs=obs,
+        selection_window=1,
+        bin_size=env.bin_size,
+        tolerance=env.tolerance,
+        item_generator=gen,
+        horizon=2,
+        num_samples=2,
+        rng=torch.Generator().manual_seed(0),
+        score_chunk=64,
+    )
+
+    expected_reward = (0.35**3) / (0.5**3)
+    assert torch.allclose(
+        h1[obs.valid], torch.full_like(h1[obs.valid], expected_reward + 10.0), atol=1e-4
+    )
+    assert torch.allclose(
+        h2[obs.valid], torch.full_like(h2[obs.valid], expected_reward), atol=1e-4
+    )
