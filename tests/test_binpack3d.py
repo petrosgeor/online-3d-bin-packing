@@ -1,14 +1,18 @@
 """Core invariant and smoke tests for binpack3d."""
 
 import functools
+from dataclasses import fields
 from pathlib import Path
 
+import pytest
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.candidates import landed_candidates
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.indexing import candidate_parts_from_index
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies.random import random_actions
 from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
@@ -17,6 +21,12 @@ from binpack3d.policy_iteration.collection import (
     bootstrapped_targets,
     collect_rollout,
     value_dataset,
+)
+from binpack3d.policy_iteration.distillation import (
+    CollectionStats,
+    PolicyDataset,
+    collect_policy_dataset,
+    epsilon_greedy_actions,
 )
 from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.training import train
@@ -422,3 +432,110 @@ def test_rollout_scores_dead_trajectory_zero_terminal_value() -> None:
     assert torch.allclose(
         h2[obs.valid], torch.full_like(h2[obs.valid], expected_reward), atol=1e-4
     )
+
+
+def test_epsilon_greedy_actions(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=4,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=2,
+        generator=UniformGenerator(min_size=0.1, max_size=0.4),
+        seed=0,
+        device=device,
+    )
+    obs = env.reset()
+    torch.manual_seed(0)
+    model = ValueNetwork(3, 2, width=16, feedforward_width=32).to(device)
+    scores = one_step_scores(model, obs, env.selection_window, env.bin_size, 64)
+
+    def run(epsilon: float, seed: int) -> torch.Tensor:
+        return epsilon_greedy_actions(
+            obs, scores, epsilon, torch.Generator().manual_seed(seed)
+        )
+
+    # epsilon = 0 is greedy; epsilon = 1 is random_actions after the B-number
+    # explore draw.
+    assert torch.equal(run(0.0, 0), greedy_actions(scores))
+    rng = torch.Generator().manual_seed(1)
+    torch.rand(4, generator=rng)
+    assert torch.equal(run(1.0, 1), random_actions(obs, rng))
+
+    # Any epsilon picks valid candidates and is fixed by the seed.
+    half = run(0.5, 2)
+    assert torch.equal(half, run(0.5, 2))
+    assert obs.valid[torch.arange(4, device=device), half].all()
+    with pytest.raises(ValueError):
+        run(1.5, 0)
+
+
+def test_collect_policy_dataset_invariants(device: str, tmp_path: Path) -> None:
+    m = 2
+
+    def collect() -> tuple[PolicyDataset, CollectionStats, BinPackingEnv, ValueNetwork]:
+        env = BinPackingEnv(
+            batch_size=3,
+            bin_size=BIN_SIZE,
+            max_items=8,
+            lookahead=3,
+            selection_window=m,
+            generator=UniformGenerator(min_size=0.2, max_size=0.5),
+            seed=0,
+            device=device,
+        )
+        torch.manual_seed(0)
+        model = ValueNetwork(3, m, width=16, feedforward_width=32).to(device)
+        # 12 steps > max_items = 8, so every bin ends an episode and restarts.
+        data, stats = collect_policy_dataset(
+            model,
+            env,
+            steps_per_bin=12,
+            epsilon=0.2,
+            score_chunk=64,
+            rng=torch.Generator().manual_seed(0),
+        )
+        return data, stats, env, model
+
+    data, stats, env, model = collect()
+
+    # Packing: every state has at least one candidate, and both window slots
+    # are used.
+    assert data.num_states == 36
+    assert data.offsets[0] == 0
+    assert data.offsets[-1] == len(data.valid_scores)
+    assert (data.offsets.diff() >= 1).all()
+    assert set(data.valid_item_index.tolist()) == set(range(m))
+
+    # Restarts: the ended episodes are counted, and the states recorded after a
+    # restart start from an empty bin.
+    assert stats.episodes_finished >= 3
+    assert stats.mean_finished_fill is not None
+    assert 0 < stats.mean_finished_fill <= 1
+    assert int((data.count == 0).sum()) > 3
+
+    # Exactness: rebuilding every state's legal candidates and scores from its
+    # (boxes, count, items) gives the recorded rows, in the same order.
+    boxes = data.boxes.to(device)
+    count = data.count.to(device)
+    items = data.items.to(device)
+    candidates, valid = landed_candidates(
+        boxes, count, items[:, :m], env.bin_size, env.tolerance
+    )
+    obs = Observation(boxes, count, items, candidates, valid)
+    scores = one_step_scores(model, obs, m, env.bin_size, 64)
+    pairs = valid.nonzero()
+    item_index, _, _, _ = candidate_parts_from_index(pairs[:, 1], m, env.max_items)
+    assert torch.equal(valid.sum(dim=1).cpu(), data.offsets.diff())
+    assert torch.equal(candidates[valid].cpu(), data.valid_candidates)
+    assert torch.equal(item_index.cpu(), data.valid_item_index)
+    assert torch.allclose(scores[valid].cpu(), data.valid_scores, atol=1e-5)
+
+    # Determinism and the save / load round trip.
+    again, _, _, _ = collect()
+    path = tmp_path / "data.pt"
+    data.save(path)
+    loaded = PolicyDataset.load(path)
+    for field in fields(PolicyDataset):
+        assert torch.equal(getattr(again, field.name), getattr(data, field.name))
+        assert torch.equal(getattr(loaded, field.name), getattr(data, field.name))
