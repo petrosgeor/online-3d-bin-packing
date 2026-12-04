@@ -1,9 +1,9 @@
-"""Train a 3D value network on 1.2 x 0.8 x 1.0 m bins with uniform items (0.1 to 0.4 m).
+"""Train a 3D value network on 1.2 x 0.8 m pallets with uniform items (0.1 to 0.4 m).
 
 Run with ``uv run python scripts/binpack3d/train.py --run-name <name>``. The settings
-are the constants below. Logs, the trained
-weights and ``config.json`` (every setting and the git commit) go to
-``runs/binpack3d/<name>/``.
+are the constants below; the flags override some of them (the bin height defaults
+to 1.0 m). Logs, the trained weights and ``config.json`` (every setting and the
+git commit) go to ``runs/binpack3d/<name>/``.
 """
 
 import argparse
@@ -22,15 +22,16 @@ from binpack3d.evaluation import EvaluationSet
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
 
-# Problem.
-BIN_SIZE = (1.2, 0.8, 1.0)
+# Problem. The pallet footprint is fixed; --bin-height sets the third side.
+BIN_FOOTPRINT = (1.2, 0.8)
+BIN_HEIGHT = 1.0
 MIN_SIZE = 0.1
 MAX_SIZE = 0.4
 # Storage cap of each bin's box list, not a rule of the MDP (the value network
-# has no count feature). A 0.96 m^3 bin holds ~61 average items (mean volume
-# 0.25^3 = 0.015625 m^3) at 100% fill; 120 gives ~2x headroom so a strong
-# learned policy will not hit the cap even on sequences of smaller items, while
-# keeping the padded attention sequence (MAX_ITEMS + LOOKAHEAD) compact.
+# has no count feature). Rule: about 2x the number of average items (mean
+# volume 0.25^3 = 0.015625 m^3) that fill the bin 100%, so a strong learned
+# policy will not hit the cap even on sequences of smaller items. A 1.0 m bin
+# holds ~61 such items, so 120; a 2.0 m bin holds ~123, so --max-items 240.
 MAX_ITEMS = 120
 LOOKAHEAD = 3
 SELECTION_WINDOW = 1
@@ -80,6 +81,8 @@ def git_commit() -> tuple[str, bool]:
 def write_config(
     run_dir: Path,
     run_name: str,
+    bin_size: tuple[float, float, float],
+    max_items: int,
     rounds: int,
     lookahead: int,
     selection_window: int,
@@ -96,10 +99,10 @@ def write_config(
         "git_commit": commit,
         "uncommitted_changes": uncommitted_changes,
         "device": device,
-        "bin_size": BIN_SIZE,
+        "bin_size": bin_size,
         "min_size": MIN_SIZE,
         "max_size": MAX_SIZE,
-        "max_items": MAX_ITEMS,
+        "max_items": max_items,
         "lookahead": lookahead,
         "selection_window": selection_window,
         "width": width,
@@ -129,6 +132,8 @@ def main(
     selection_window: int,
     width: int,
     layers: int,
+    bin_height: float,
+    max_items: int,
 ) -> None:
     """Build everything from the constants, train, and save the weights.
 
@@ -140,6 +145,9 @@ def main(
         selection_window: number of selectable items ``m`` (``1 <= m <= k``).
         width: token width ``D`` of the value network.
         layers: number of encoder layers of the value network.
+        bin_height: height of the bin in metres; the footprint is
+            ``BIN_FOOTPRINT``.
+        max_items: capacity of each bin's box list.
 
     Raises:
         FileExistsError: if ``runs/binpack3d/<run_name>`` already exists.
@@ -147,15 +155,25 @@ def main(
     run_dir = Path("runs") / "binpack3d" / run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    bin_size = (*BIN_FOOTPRINT, bin_height)
     write_config(
-        run_dir, run_name, rounds, lookahead, selection_window, width, layers, device
+        run_dir,
+        run_name,
+        bin_size,
+        max_items,
+        rounds,
+        lookahead,
+        selection_window,
+        width,
+        layers,
+        device,
     )
 
     generator = UniformGenerator(min_size=MIN_SIZE, max_size=MAX_SIZE)
     env = BinPackingEnv(
         batch_size=BINS,
-        bin_size=BIN_SIZE,
-        max_items=MAX_ITEMS,
+        bin_size=bin_size,
+        max_items=max_items,
         lookahead=lookahead,
         selection_window=selection_window,
         generator=generator,
@@ -163,8 +181,8 @@ def main(
         device=device,
     )
     eval_set = EvaluationSet(
-        bin_size=BIN_SIZE,
-        max_items=MAX_ITEMS,
+        bin_size=bin_size,
+        max_items=max_items,
         generator=generator,
         seed=EVAL_SEED,
         num_bins=EVAL_BINS,
@@ -217,6 +235,8 @@ if __name__ == "__main__":
     parser.add_argument("--selection-window", type=int, default=SELECTION_WINDOW)
     parser.add_argument("--width", type=int, default=WIDTH)
     parser.add_argument("--layers", type=int, default=LAYERS)
+    parser.add_argument("--bin-height", type=float, default=BIN_HEIGHT)
+    parser.add_argument("--max-items", type=int, default=MAX_ITEMS)
     args = parser.parse_args()
     main(
         args.run_name,
@@ -225,4 +245,6 @@ if __name__ == "__main__":
         args.selection_window,
         args.width,
         args.layers,
+        args.bin_height,
+        args.max_items,
     )
