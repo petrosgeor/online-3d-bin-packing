@@ -139,6 +139,12 @@ def test_value_network_symmetries() -> None:
         net_m1(permuted, data.count, data.items, env.bin_size), values, atol=1e-5
     )
 
+    # Invariant to the number of padding rows after the placed boxes.
+    padded = torch.cat([data.boxes, torch.zeros_like(data.boxes)], dim=1)
+    assert torch.allclose(
+        net_m1(padded, data.count, data.items, env.bin_size), values, atol=1e-5
+    )
+
     # Sensitive to item order when waiting times differ (m=1), invariant when equal (m=3).
     swapped = data.items.clone()
     swapped[:, [0, 1]] = data.items[:, [1, 0]]

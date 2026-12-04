@@ -159,17 +159,24 @@ class ValueNetwork(nn.Module):
         for the last slot, the item that has not arrived.
         """
 
-        tokens: Float32[Tensor, "N max_items+k D"]
-        padding: Bool[Tensor, "N max_items+k"]
+        # Keep only the first n rows, n = the largest count in the batch. The
+        # rows after them are padding in every afterstate, so attention masks
+        # them everywhere and the readout never sees them: the values do not
+        # change, and the sequence shrinks from max_items + k to n + k tokens.
+        n = int(packed_boxes_count.max())
+        used_boxes: Float32[Tensor, "N n 6"] = packed_boxes[:, :n, :]
+
+        tokens: Float32[Tensor, "N n+k D"]
+        padding: Bool[Tensor, "N n+k"]
         tokens, padding = self.tokens(
-            packed_boxes=packed_boxes,
+            packed_boxes=used_boxes,
             packed_boxes_count=packed_boxes_count,
             lookahead_items=lookahead_items,
             bin_size=bin_size,
         )
 
         # True in ``padding`` marks a token that attention must ignore.
-        contextualized_tokens: Float32[Tensor, "N max_items+k D"] = self.encoder(
+        contextualized_tokens: Float32[Tensor, "N n+k D"] = self.encoder(
             tokens, src_key_padding_mask=padding
         )
 
