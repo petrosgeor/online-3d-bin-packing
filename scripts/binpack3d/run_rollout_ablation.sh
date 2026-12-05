@@ -3,8 +3,9 @@
 # (runs/binpack3d/m-ablation-k6/m1), one configuration after another.
 # Depth H = 0 is the one-step greedy policy. For each depth H = 1..4, the
 # imagined arrivals are either the mean item (certainty equivalence, tag
-# d<H>-ce) or M = 1, 2, 4, 8 sampled sequences (tag d<H>-m<M>). Rollouts search
-# the top 8 candidates of each step. 21 configurations in all.
+# d<H>-ce) or M = 1, 2, 4, 8 sampled sequences (tag d<H>-m<M>). Only the 8 best
+# root candidates by one-step score are rolled out; inside the rollout the
+# greedy base policy scores every candidate. 21 configurations in all.
 #
 # Run it inside tmux so it outlives the terminal:
 #   tmux new-session -d -s binpack3d-rollout-ablation -n eval scripts/binpack3d/run_rollout_ablation.sh
