@@ -29,6 +29,13 @@ from binpack3d.policy_iteration.distillation import (
     epsilon_greedy_actions,
 )
 from binpack3d.policy_iteration.placer import PlacerNetwork
+from binpack3d.policy_iteration.placer_training import (
+    evaluate_placer_dataset,
+    gather_placer_batch,
+    placer_actions,
+    placer_kl_loss,
+    train_placer,
+)
 from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
@@ -862,3 +869,216 @@ def test_placer_network_gradients_and_validation(device: str) -> None:
         PlacerNetwork(lookahead=4, num_encoder_layers=0)
     with pytest.raises(ValueError):
         PlacerNetwork(lookahead=4, num_decoder_layers=0)
+
+
+def test_placer_kl_loss(device: str) -> None:
+    scores = torch.tensor(
+        [[0.50, 0.50, 0.40, -torch.inf], [0.60, 0.55, 0.50, 0.45]],
+        dtype=torch.float32,
+        device=device,
+    )
+    valid = torch.tensor(
+        [[True, True, True, False], [True, True, True, True]],
+        dtype=torch.bool,
+        device=device,
+    )
+
+    # Exact teacher distribution gives zero KL.
+    temp = 0.05
+    exact_logits = (scores / temp).masked_fill(~valid, -torch.inf)
+    zero_kl = placer_kl_loss(exact_logits, scores, valid, temperature=temp)
+    assert torch.allclose(zero_kl, torch.tensor(0.0, device=device), atol=1e-6)
+
+    # Mismatched logits give positive KL and finite gradients without NaN on padding.
+    raw = torch.zeros_like(scores, requires_grad=True)
+    masked = raw.masked_fill(~valid, -torch.inf)
+    loss = placer_kl_loss(masked, scores, valid, temperature=temp)
+    assert float(loss.detach()) > 0.0
+    loss.backward()
+    assert raw.grad is not None and raw.grad.isfinite().all()
+    assert float(raw.grad[0, 3]) == 0.0
+
+    # temperature == 0: tie-split hard cross-entropy gives zero KL when tied winners
+    # share the top logit and higher loss when only one tied winner is favored.
+    tied_logits = torch.tensor(
+        [[20.0, 20.0, -20.0, -torch.inf], [20.0, -20.0, -20.0, -20.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    assert float(placer_kl_loss(tied_logits, scores, valid, temperature=0.0)) < 1e-5
+    one_hot_logits = torch.tensor(
+        [[20.0, -20.0, -20.0, -torch.inf], [20.0, -20.0, -20.0, -20.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    assert float(placer_kl_loss(one_hot_logits, scores, valid, temperature=0.0)) > 1.0
+
+    with pytest.raises(ValueError):
+        placer_kl_loss(exact_logits, scores, valid, temperature=-0.1)
+    bad_valid = valid.clone()
+    bad_valid[0] = False
+    with pytest.raises(ValueError):
+        placer_kl_loss(exact_logits, scores, bad_valid, temperature=temp)
+
+
+def test_placer_actions_and_batch_gathering(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=2,
+        generator=UniformGenerator(min_size=0.1, max_size=0.35),
+        seed=3,
+        device=device,
+    )
+    obs = env.reset()
+    torch.manual_seed(0)
+    placer = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+
+    for slot in (0, 1):
+        actions = placer_actions(
+            placer, obs, env.bin_size, item_slot=slot, selection_window=2
+        )
+        assert actions.shape == (3,)
+        assert obs.valid[torch.arange(3, device=device), actions].all()
+        decoded_item, _, _, _ = candidate_parts_from_index(
+            actions, env.selection_window, env.max_items
+        )
+        assert (decoded_item == slot).all()
+
+    # Stepping the environment with placer_actions works.
+    next_obs, _, _ = env.step(
+        placer_actions(placer, obs, env.bin_size, item_slot=1, selection_window=2)
+    )
+    assert (next_obs.count == 1).all()
+
+    # Ungrouped m = 2 PolicyDataset raises when gathered into a single-item batch.
+    teacher = ValueNetwork(4, 2, width=16, feedforward_width=32).to(device)
+    multi_data, _ = collect_policy_dataset(
+        teacher,
+        env,
+        steps_per_bin=2,
+        epsilon=0.0,
+        score_chunk=64,
+        rng=torch.Generator().manual_seed(0),
+    )
+    with pytest.raises(ValueError):
+        gather_placer_batch(multi_data, torch.arange(3), device)
+
+
+def test_train_placer_smoke(device: str, tmp_path: Path) -> None:
+    gen = UniformGenerator(min_size=0.15, max_size=0.4)
+    train_env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=1,
+        generator=gen,
+        seed=10,
+        device=device,
+    )
+    val_env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=3,
+        selection_window=1,
+        generator=gen,
+        seed=20,
+        device=device,
+    )
+    eval_set = EvaluationSet(
+        bin_size=BIN_SIZE,
+        max_items=8,
+        generator=gen,
+        seed=100,
+        num_bins=3,
+        episodes_per_bin=2,
+    )
+
+    torch.manual_seed(0)
+    teacher = ValueNetwork(3, 1, width=16, feedforward_width=32).to(device)
+    train_data, _ = collect_policy_dataset(
+        teacher,
+        train_env,
+        steps_per_bin=6,
+        epsilon=0.1,
+        score_chunk=64,
+        rng=torch.Generator().manual_seed(0),
+    )
+    val_data, _ = collect_policy_dataset(
+        teacher,
+        val_env,
+        steps_per_bin=4,
+        epsilon=0.1,
+        score_chunk=64,
+        rng=torch.Generator().manual_seed(1),
+    )
+
+    torch.manual_seed(0)
+    placer = PlacerNetwork(
+        lookahead=3,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    before = {name: p.detach().clone() for name, p in placer.named_parameters()}
+    optimizer = torch.optim.AdamW(placer.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=2)
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    writer = SummaryWriter(str(tmp_path / "logs"))
+    try:
+        train_placer(
+            network=placer,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            train_data=train_data,
+            val_data=val_data,
+            bin_size=train_env.bin_size,
+            eval_set=eval_set,
+            epochs=2,
+            batch_size=8,
+            temperature=0.005,
+            eval_every=1,
+            save_every=1,
+            generator=torch.Generator().manual_seed(0),
+            writer=writer,
+            checkpoint_dir=ckpt_dir,
+        )
+    finally:
+        writer.close()
+
+    assert any(not torch.equal(p, before[n]) for n, p in placer.named_parameters())
+    metrics = evaluate_placer_dataset(
+        placer, val_data, train_env.bin_size, batch_size=8, temperature=0.005
+    )
+    assert metrics.kl >= 0.0
+    assert metrics.regret >= 0.0
+    assert 0.0 <= metrics.top1 <= metrics.top5 <= 1.0
+    assert {p.name for p in ckpt_dir.iterdir()} == {
+        "network_epoch_1.pt",
+        "network_epoch_2.pt",
+        "network.pt",
+        "network_best.pt",
+    }
+    PlacerNetwork(
+        lookahead=3,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).load_state_dict(torch.load(ckpt_dir / "network_best.pt", weights_only=True))
