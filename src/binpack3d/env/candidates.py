@@ -203,29 +203,30 @@ def landing_heights(
     does. Footprints that only touch have a shared span of 0, so they do not
     overlap. There is no support or stability condition.
 
-    Every footprint is tested against every box row, so the largest tensor here
-    has ``B * C * max_items`` entries.
+    Every footprint is tested only against box rows up to ``n = max(count)``
+    (rows past ``n`` are empty in every bin), so the largest tensor here has
+    ``B * C * n`` entries.
     """
     B, C, _ = low_xy.shape
-    max_items = boxes.shape[1]
-    half = tolerance / 2
+    n = int(count.max()) if B > 0 else 0
+    if n == 0 or C == 0:
+        return low_xy.new_zeros(B, C)
 
-    # The shared span of each candidate footprint and each box footprint.
-    span: Float32[Tensor, "B C max_items 2"] = torch.minimum(
-        high_xy[:, :, None, :], boxes[:, None, :, 3:5]
-    ) - torch.maximum(low_xy[:, :, None, :], boxes[:, None, :, 0:2])
-    row = torch.arange(max_items, device=boxes.device)
-    placed: Bool[Tensor, "B max_items"] = row[None, :] < count[:, None]
-    overlaps: Bool[Tensor, "B C max_items"] = placed[:, None, :] & (span > half).all(
-        dim=3
-    )
+    half = tolerance / 2
+    used_boxes: Float32[Tensor, "B n 6"] = boxes[:, :n, :]
+
+    # The shared span of each candidate footprint and each placed box footprint.
+    span: Float32[Tensor, "B C n 2"] = torch.minimum(
+        high_xy[:, :, None, :], used_boxes[:, None, :, 3:5]
+    ) - torch.maximum(low_xy[:, :, None, :], used_boxes[:, None, :, 0:2])
+    row = torch.arange(n, device=boxes.device)
+    placed: Bool[Tensor, "B n"] = row[None, :] < count[:, None]
+    overlaps: Bool[Tensor, "B C n"] = placed[:, None, :] & (span > half).all(dim=3)
 
     # The floor is at height 0 and every top is positive, so filling with 0
     # gives "the highest overlapping top, or the floor".
-    tops: Float32[Tensor, "B C max_items"] = boxes[:, None, :, 5].expand(
-        B, C, max_items
-    )
-    return torch.where(overlaps, tops, torch.zeros_like(tops)).amax(dim=2)
+    tops: Float32[Tensor, "B C n"] = used_boxes[:, None, :, 5].expand(B, C, n)
+    return torch.where(overlaps, tops, 0.0).amax(dim=2)
 
 
 def legal_candidates(

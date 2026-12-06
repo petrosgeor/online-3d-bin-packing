@@ -9,7 +9,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from binpack3d.env.afterstates import candidate_afterstates
-from binpack3d.env.candidates import landed_candidates
+from binpack3d.env.candidates import landed_candidates, landing_heights
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.env.indexing import candidate_parts_from_index
@@ -1082,3 +1082,41 @@ def test_train_placer_smoke(device: str, tmp_path: Path) -> None:
         num_heads=4,
         feedforward_width=32,
     ).load_state_dict(torch.load(ckpt_dir / "network_best.pt", weights_only=True))
+
+
+def test_landing_heights_trims_to_max_count(device: str) -> None:
+    low_xy = torch.tensor(
+        [
+            [[0.0, 0.0], [0.5, 0.5], [0.1, 0.1]],
+            [[0.0, 0.0], [0.15, 0.15], [0.7, 0.7]],
+        ],
+        device=device,
+    )
+    high_xy = low_xy + 0.2
+    empty_boxes = torch.zeros((2, 6, 6), device=device)
+    zero_count = torch.zeros(2, dtype=torch.int64, device=device)
+    assert torch.equal(
+        landing_heights(low_xy, high_xy, empty_boxes, zero_count, tolerance=1e-4),
+        torch.zeros((2, 3), device=device),
+    )
+
+    # Non-zero heights in rows past max(count) confirm trailing rows are never read.
+    boxes_tight = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0, 0.3, 0.3, 0.4], [0.1, 0.1, 0.4, 0.25, 0.25, 0.7]],
+            [[0.1, 0.1, 0.0, 0.4, 0.4, 0.3], [0.0, 0.0, 0.0, 0.5, 0.5, 0.9]],
+        ],
+        device=device,
+    )
+    boxes_padded = torch.cat(
+        [boxes_tight, torch.full((2, 4, 6), 9.0, device=device)], dim=1
+    )
+    count = torch.tensor([2, 1], dtype=torch.int64, device=device)
+
+    heights_padded = landing_heights(
+        low_xy, high_xy, boxes_padded, count, tolerance=1e-4
+    )
+    heights_tight = landing_heights(low_xy, high_xy, boxes_tight, count, tolerance=1e-4)
+    expected = torch.tensor([[0.7, 0.0, 0.7], [0.3, 0.3, 0.0]], device=device)
+    assert torch.equal(heights_padded, heights_tight)
+    assert torch.equal(heights_padded, expected)
