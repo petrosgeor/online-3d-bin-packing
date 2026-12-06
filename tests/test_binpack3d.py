@@ -15,7 +15,11 @@ from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.env.indexing import candidate_parts_from_index
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies.random import random_actions
-from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
+from binpack3d.policy_iteration.acting import (
+    greedy_actions,
+    one_step_scores,
+    sequential_actions,
+)
 from binpack3d.policy_iteration.collection import (
     Rollout,
     bootstrapped_targets,
@@ -1120,3 +1124,248 @@ def test_landing_heights_trims_to_max_count(device: str) -> None:
     expected = torch.tensor([[0.7, 0.0, 0.7], [0.3, 0.3, 0.0]], device=device)
     assert torch.equal(heights_padded, heights_tight)
     assert torch.equal(heights_padded, expected)
+
+
+def test_sequential_actions(device: str) -> None:
+    # At selection_window = 1, sequential_actions equals greedy_actions(one_step_scores).
+    gen = UniformGenerator(min_size=0.1, max_size=0.35)
+    env_m1 = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=1,
+        generator=gen,
+        seed=5,
+        device=device,
+    )
+    torch.manual_seed(1)
+    value_m1 = ValueNetwork(4, 1, width=16, feedforward_width=32).to(device)
+    placer = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    placer.eval()
+
+    obs_m1 = env_m1.reset()
+    rng_m1 = torch.Generator().manual_seed(5)
+    for step in range(3):
+        seq = sequential_actions(
+            value_m1,
+            placer,
+            obs_m1,
+            selection_window=1,
+            bin_size=env_m1.bin_size,
+            chunk_size=16,
+        )
+        joint = greedy_actions(
+            one_step_scores(value_m1, obs_m1, 1, env_m1.bin_size, chunk_size=16)
+        )
+        assert torch.equal(seq, joint)
+        if step < 2:
+            obs_m1, _, _ = env_m1.step(random_actions(obs_m1, rng_m1))
+
+    # Multi-item window (k = 4, m = 3): invariance to chunk_size and match to explicit Stage 1+2.
+    env = BinPackingEnv(
+        batch_size=4,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=3,
+        generator=gen,
+        seed=7,
+        device=device,
+    )
+    obs = env.reset()
+    rng = torch.Generator().manual_seed(7)
+    for _ in range(2):
+        obs, _, _ = env.step(random_actions(obs, rng))
+
+    torch.manual_seed(2)
+    value = ValueNetwork(4, 3, width=16, feedforward_width=32).to(device)
+
+    actions_small_chunk = sequential_actions(
+        value, placer, obs, selection_window=3, bin_size=env.bin_size, chunk_size=2
+    )
+    actions_large_chunk = sequential_actions(
+        value, placer, obs, selection_window=3, bin_size=env.bin_size, chunk_size=1024
+    )
+    assert actions_small_chunk.shape == (4,)
+    assert torch.equal(actions_small_chunk, actions_large_chunk)
+    assert obs.valid[torch.arange(4, device=device), actions_large_chunk].all()
+
+    # Invert placer logits so Stage 1 proposes poor placements, confirming Stage 2 refines them.
+    with torch.no_grad():
+        placer.logit_head.weight.neg_()
+        placer.logit_head.bias.neg_()
+
+    actual = sequential_actions(
+        value, placer, obs, selection_window=3, bin_size=env.bin_size, chunk_size=32
+    )
+    all_scores = one_step_scores(value, obs, 3, env.bin_size, chunk_size=64)
+    c_item = obs.valid.shape[1] // 3
+    slot_scores = all_scores.reshape(4, 3, c_item)
+    expected_actions = torch.empty(4, dtype=torch.int64, device=device)
+    refined_bins = 0
+    for b in range(4):
+        single = obs.subset(torch.tensor([b], device=device))
+        best_stage1_score = -torch.inf
+        best_slot = -1
+        proposed_for_best = -1
+        for slot in range(3):
+            if not single.valid.reshape(3, c_item)[slot].any():
+                continue
+            cand = int(
+                placer_actions(
+                    placer, single, env.bin_size, item_slot=slot, selection_window=3
+                )[0]
+            )
+            score = float(all_scores[b, cand])
+            if score > best_stage1_score:
+                best_stage1_score = score
+                best_slot = slot
+                proposed_for_best = cand
+        best_local = int(slot_scores[b, best_slot].argmax())
+        expected_actions[b] = best_slot * c_item + best_local
+        if expected_actions[b] != proposed_for_best:
+            assert float(all_scores[b, expected_actions[b]]) > best_stage1_score
+            refined_bins += 1
+    assert torch.equal(actual, expected_actions)
+    assert refined_bins >= 1
+
+    # Infeasible item handling: mask slot 0 to infeasible while slots 1..2 stay valid.
+    masked_valid = obs.valid.clone().reshape(4, 3, c_item)
+    masked_valid[:, 0, :] = False
+    obs_infeasible = Observation(
+        boxes=obs.boxes,
+        count=obs.count,
+        items=obs.items,
+        candidates=obs.candidates,
+        valid=masked_valid.reshape(4, 3 * c_item),
+    )
+    infeasible_actions = sequential_actions(
+        value,
+        placer,
+        obs_infeasible,
+        selection_window=3,
+        bin_size=env.bin_size,
+        chunk_size=4,
+    )
+    assert obs_infeasible.valid[
+        torch.arange(4, device=device), infeasible_actions
+    ].all()
+    chosen_slots, _, _, _ = candidate_parts_from_index(
+        infeasible_actions, 3, env.max_items
+    )
+    assert (chosen_slots != 0).all()
+
+    # Input validation.
+    with pytest.raises(ValueError):
+        sequential_actions(value, placer, obs, 3, env.bin_size, chunk_size=0)
+    with pytest.raises(ValueError):
+        sequential_actions(value, placer, obs, 0, env.bin_size, chunk_size=4)
+    with pytest.raises(ValueError):
+        sequential_actions(value, placer, obs, 5, env.bin_size, chunk_size=4)
+    wrong_placer = PlacerNetwork(lookahead=3, width=16, feedforward_width=32).to(device)
+    with pytest.raises(ValueError):
+        sequential_actions(value, wrong_placer, obs, 3, env.bin_size, chunk_size=4)
+    none_valid = obs.valid.clone()
+    none_valid[1] = False
+    obs_empty = Observation(
+        boxes=obs.boxes,
+        count=obs.count,
+        items=obs.items,
+        candidates=obs.candidates,
+        valid=none_valid,
+    )
+    with pytest.raises(ValueError):
+        sequential_actions(value, placer, obs_empty, 3, env.bin_size, chunk_size=4)
+
+
+def test_train_with_placer_smoke(device: str, tmp_path: Path) -> None:
+    gen = UniformGenerator(min_size=0.15, max_size=0.35)
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=3,
+        generator=gen,
+        seed=11,
+        device=device,
+    )
+    eval_set = EvaluationSet(
+        bin_size=BIN_SIZE,
+        max_items=8,
+        generator=gen,
+        seed=101,
+        num_bins=3,
+        episodes_per_bin=2,
+    )
+    torch.manual_seed(0)
+    network = ValueNetwork(4, 3, width=16, feedforward_width=32).to(device)
+    placer = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    placer.eval()
+    placer.requires_grad_(False)
+
+    net_before = {n: p.detach().clone() for n, p in network.named_parameters()}
+    placer_before = {n: p.detach().clone() for n, p in placer.named_parameters()}
+    optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    writer = SummaryWriter(str(tmp_path / "logs"))
+    try:
+        train(
+            network=network,
+            optimizer=optimizer,
+            env=env,
+            eval_set=eval_set,
+            rounds=2,
+            steps_per_bin=4,
+            batch_size=8,
+            eval_every=2,
+            chunk_size=16,
+            generator=torch.Generator().manual_seed(0),
+            writer=writer,
+            checkpoint_dir=ckpt_dir,
+            save_every=2,
+            placer=placer,
+        )
+        wrong_placer = PlacerNetwork(lookahead=3, width=16, feedforward_width=32).to(
+            device
+        )
+        with pytest.raises(ValueError):
+            train(
+                network=network,
+                optimizer=optimizer,
+                env=env,
+                eval_set=eval_set,
+                rounds=1,
+                steps_per_bin=2,
+                batch_size=4,
+                eval_every=1,
+                chunk_size=16,
+                generator=torch.Generator().manual_seed(0),
+                writer=writer,
+                placer=wrong_placer,
+            )
+    finally:
+        writer.close()
+
+    assert any(not torch.equal(p, net_before[n]) for n, p in network.named_parameters())
+    for name, param in placer.named_parameters():
+        assert torch.equal(param, placer_before[name])
+        assert param.grad is None
+    assert {p.name for p in ckpt_dir.iterdir()} == {"network_round_2.pt", "network.pt"}

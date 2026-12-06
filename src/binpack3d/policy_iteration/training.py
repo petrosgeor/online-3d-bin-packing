@@ -11,12 +11,17 @@ from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies import Policy
-from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
+from binpack3d.policy_iteration.acting import (
+    greedy_actions,
+    one_step_scores,
+    sequential_actions,
+)
 from binpack3d.policy_iteration.collection import (
     ValueDataset,
     collect_rollout,
     value_dataset,
 )
+from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
 
 
@@ -101,6 +106,7 @@ def train(
     writer: SummaryWriter,
     checkpoint_dir: Path | None = None,
     save_every: int | None = None,
+    placer: PlacerNetwork | None = None,
 ) -> None:
     """Run rounds of collecting with the greedy policy and fitting the network.
 
@@ -133,10 +139,15 @@ def train(
         save_every: how often, in completed rounds, to save the weights when
             ``checkpoint_dir`` is given. Defaults to ``eval_every``, so each
             saved network is one that was also evaluated.
+        placer: optional frozen placer network for two-stage sequential acting
+            (``sequential_actions``) instead of scoring every ``(item, box)``
+            pair jointly. When given, it must be on ``env``'s device and match
+            ``env``'s lookahead.
 
     Raises:
-        ValueError: if any count or size is less than 1, or if ``network`` and
-            ``env`` differ in lookahead, selection window or device.
+        ValueError: if any count or size is less than 1, or if ``network``
+            (or ``placer``) and ``env`` differ in lookahead, selection window
+            or device.
     """
     for name, value in (
         ("rounds", rounds),
@@ -164,6 +175,16 @@ def train(
         raise ValueError(
             f"network is on device {network_device}, env is on {env.bin_size.device}"
         )
+    if placer is not None:
+        if placer.lookahead != env.lookahead:
+            raise ValueError(
+                f"placer has lookahead {placer.lookahead}, env has {env.lookahead}"
+            )
+        placer_device = next(placer.parameters()).device
+        if placer_device != network_device:
+            raise ValueError(
+                f"placer is on device {placer_device}, network is on {network_device}"
+            )
 
     # Snap eval_set's bin sides onto its own lattice on env's device, matching
     # evaluation_env, so scoring stays exact if eval_set uses another bin size.
@@ -175,6 +196,10 @@ def train(
     def greedy_policy(bin_size: Float32[Tensor, " 3"]) -> Policy:
         def policy(obs: Observation) -> Int64[Tensor, " B"]:
             # Reads the network as it is now, so it follows every update.
+            if placer is not None:
+                return sequential_actions(
+                    network, placer, obs, env.selection_window, bin_size, chunk_size
+                )
             scores = one_step_scores(
                 network, obs, env.selection_window, bin_size, chunk_size
             )

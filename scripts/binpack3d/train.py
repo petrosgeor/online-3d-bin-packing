@@ -8,6 +8,7 @@ git commit) go to ``runs/binpack3d/<name>/``.
 
 import argparse
 import json
+import math
 import subprocess
 import time
 from datetime import datetime
@@ -19,6 +20,7 @@ from torch.utils.tensorboard import SummaryWriter
 from binpack3d.env.environment import BinPackingEnv
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.evaluation import EvaluationSet
+from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
 
@@ -78,6 +80,49 @@ def git_commit() -> tuple[str, bool]:
     return commit, changes != ""
 
 
+def load_placer(
+    checkpoint_path: Path,
+    lookahead: int,
+    bin_size: tuple[float, float, float],
+    device: str,
+) -> PlacerNetwork:
+    """Load a frozen ``PlacerNetwork`` from ``checkpoint_path`` and check its config."""
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"placer checkpoint not found: {checkpoint_path}")
+    config_path = checkpoint_path.parent / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"placer config not found: {config_path}")
+
+    cfg = json.loads(config_path.read_text())
+    placer_lookahead = int(cfg["lookahead"])
+    if placer_lookahead != lookahead:
+        raise ValueError(
+            f"placer has lookahead {placer_lookahead}, run requested {lookahead}"
+        )
+    placer_bin = cfg["bin_size"]
+    if len(placer_bin) != 3 or not all(
+        math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-6)
+        for a, b in zip(placer_bin, bin_size)
+    ):
+        raise ValueError(
+            f"placer has bin_size {tuple(placer_bin)}, run requested {bin_size}"
+        )
+
+    placer = PlacerNetwork(
+        lookahead=placer_lookahead,
+        width=int(cfg["width"]),
+        num_encoder_layers=int(cfg["enc_layers"]),
+        num_decoder_layers=int(cfg["dec_layers"]),
+        num_heads=int(cfg["num_heads"]),
+        feedforward_width=int(cfg["feedforward_width"]),
+    ).to(device)
+    state_dict = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    placer.load_state_dict(state_dict)
+    placer.eval()
+    placer.requires_grad_(False)
+    return placer
+
+
 def write_config(
     run_dir: Path,
     run_name: str,
@@ -89,6 +134,7 @@ def write_config(
     width: int,
     layers: int,
     device: str,
+    placer_checkpoint: Path | None = None,
 ) -> None:
     """Write ``config.json``: every setting of the run and the code it ran."""
     commit, uncommitted_changes = git_commit()
@@ -99,6 +145,10 @@ def write_config(
         "git_commit": commit,
         "uncommitted_changes": uncommitted_changes,
         "device": device,
+        "acting": "sequential" if placer_checkpoint is not None else "joint",
+        "placer_checkpoint": (
+            str(placer_checkpoint) if placer_checkpoint is not None else None
+        ),
         "bin_size": bin_size,
         "min_size": MIN_SIZE,
         "max_size": MAX_SIZE,
@@ -134,6 +184,7 @@ def main(
     layers: int,
     bin_height: float,
     max_items: int,
+    placer_path: Path | None = None,
 ) -> None:
     """Build everything from the constants, train, and save the weights.
 
@@ -148,14 +199,22 @@ def main(
         bin_height: height of the bin in metres; the footprint is
             ``BIN_FOOTPRINT``.
         max_items: capacity of each bin's box list.
+        placer_path: optional path to a trained ``PlacerNetwork`` checkpoint
+            for two-stage sequential acting.
 
     Raises:
         FileExistsError: if ``runs/binpack3d/<run_name>`` already exists.
     """
-    run_dir = Path("runs") / "binpack3d" / run_name
-    run_dir.mkdir(parents=True, exist_ok=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     bin_size = (*BIN_FOOTPRINT, bin_height)
+    placer = (
+        load_placer(placer_path, lookahead, bin_size, device)
+        if placer_path is not None
+        else None
+    )
+
+    run_dir = Path("runs") / "binpack3d" / run_name
+    run_dir.mkdir(parents=True, exist_ok=False)
     write_config(
         run_dir,
         run_name,
@@ -167,6 +226,7 @@ def main(
         width,
         layers,
         device,
+        placer_checkpoint=placer_path,
     )
 
     generator = UniformGenerator(min_size=MIN_SIZE, max_size=MAX_SIZE)
@@ -217,6 +277,7 @@ def main(
         writer=writer,
         checkpoint_dir=run_dir,
         save_every=SAVE_EVERY,
+        placer=placer,
     )
     writer.close()
 
@@ -237,6 +298,7 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, default=LAYERS)
     parser.add_argument("--bin-height", type=float, default=BIN_HEIGHT)
     parser.add_argument("--max-items", type=int, default=MAX_ITEMS)
+    parser.add_argument("--placer", type=Path, default=None)
     args = parser.parse_args()
     main(
         args.run_name,
@@ -247,4 +309,5 @@ if __name__ == "__main__":
         args.layers,
         args.bin_height,
         args.max_items,
+        args.placer,
     )

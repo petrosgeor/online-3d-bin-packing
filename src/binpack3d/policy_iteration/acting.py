@@ -6,7 +6,41 @@ from torch import Tensor
 
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.environment import Observation
+from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
+
+
+def _score_pairs(
+    network: ValueNetwork,
+    obs: Observation,
+    bin_index: Int64[Tensor, " N"],
+    candidate_index: Int64[Tensor, " N"],
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    chunk_size: int,
+) -> Float32[Tensor, " N"]:
+    """Score listed ``(bin, candidate)`` pairs as ``r + V(x)`` in chunks."""
+    N = len(bin_index)
+    chunk_scores: list[Float32[Tensor, " chunk"]] = []
+    for start in range(0, N, chunk_size):
+        # The pairs of this chunk: rows start .. start + chunk_size - 1
+        # (fewer in the last chunk).
+        rows = slice(start, start + chunk_size)
+        chunk_bin_index: Int64[Tensor, " chunk"] = bin_index[rows]
+        chunk_candidate_index: Int64[Tensor, " chunk"] = candidate_index[rows]
+
+        boxes_after: Float32[Tensor, "chunk max_items 6"]
+        count_after: Int64[Tensor, " chunk"]
+        items_after: Float32[Tensor, "chunk k 3"]
+        reward: Float32[Tensor, " chunk"]
+        boxes_after, count_after, items_after, reward = candidate_afterstates(
+            obs, chunk_bin_index, chunk_candidate_index, selection_window, bin_size
+        )
+        value: Float32[Tensor, " chunk"] = network(
+            boxes_after, count_after, items_after, bin_size
+        )
+        chunk_scores.append(reward + value)
+    return torch.cat(chunk_scores) if chunk_scores else obs.boxes.new_zeros(0)
 
 
 def one_step_scores(
@@ -38,37 +72,22 @@ def one_step_scores(
         pairs: Int64[Tensor, "N 2"] = obs.valid.nonzero()
         bin_index: Int64[Tensor, " N"] = pairs[:, 0]
         candidate_index: Int64[Tensor, " N"] = pairs[:, 1]
-        N = len(pairs)
 
         # 2. Score the pairs, chunk_size at a time: build their afterstates,
         # then run the network once on them.
-        chunk_scores: list[Float32[Tensor, " chunk"]] = []
-        for start in range(0, N, chunk_size):
-            # The pairs of this chunk: rows start .. start + chunk_size - 1
-            # (fewer in the last chunk).
-            rows = slice(start, start + chunk_size)
-            chunk_bin_index: Int64[Tensor, " chunk"] = bin_index[rows]
-            chunk_candidate_index: Int64[Tensor, " chunk"] = candidate_index[rows]
-
-            boxes_after: Float32[Tensor, "chunk max_items 6"]
-            count_after: Int64[Tensor, " chunk"]
-            items_after: Float32[Tensor, "chunk k 3"]
-            reward: Float32[Tensor, " chunk"]
-            boxes_after, count_after, items_after, reward = candidate_afterstates(
-                obs, chunk_bin_index, chunk_candidate_index, selection_window, bin_size
-            )
-            value: Float32[Tensor, " chunk"] = network(
-                boxes_after, count_after, items_after, bin_size
-            )
-            chunk_scores.append(reward + value)
-        pair_scores: Float32[Tensor, " N"] = (
-            torch.cat(chunk_scores) if chunk_scores else obs.boxes.new_zeros(0)
+        pair_scores: Float32[Tensor, " N"] = _score_pairs(
+            network,
+            obs,
+            bin_index,
+            candidate_index,
+            selection_window,
+            bin_size,
+            chunk_size,
         )
 
         # 3. Write each pair's score into its bin's row; every other entry is
         # -inf.
-        scores: Float32[Tensor, "B C"]
-        scores = torch.full(
+        scores: Float32[Tensor, "B C"] = torch.full(
             obs.valid.shape,
             fill_value=-torch.inf,
             dtype=torch.float32,
@@ -77,6 +96,144 @@ def one_step_scores(
         scores[bin_index, candidate_index] = pair_scores
 
     return scores
+
+
+def sequential_actions(
+    network: ValueNetwork,
+    placer: PlacerNetwork,
+    obs: Observation,
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    chunk_size: int,
+) -> Int64[Tensor, " B"]:
+    """Choose actions in two sequential stages: item selection, then placement.
+
+    1. **Stage 1 (box selection):** for each feasible window item ``u1`` of each
+       bin, query ``placer`` once to pick a candidate placement, then score that
+       single placement with ``r + V(x)`` via ``network`` to pick ``chosen_item``.
+    2. **Stage 2 (placement refinement):** score every legal candidate of
+       ``chosen_item`` with ``r + V(x)`` via ``network`` and return the flat
+       candidate index of the highest-scoring placement.
+
+    Runs without gradients. Both ``network`` and ``placer`` must be on the
+    device of ``obs``.
+
+    Raises:
+        ValueError: if ``chunk_size < 1``, ``selection_window`` is not in
+            ``1..k``, ``placer.lookahead`` does not match ``k``, the candidate
+            table width is not divisible by ``selection_window``, or any bin has
+            no valid candidate.
+    """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
+    k = obs.items.shape[1]
+    if not 1 <= selection_window <= k:
+        raise ValueError(
+            f"selection_window must be in 1..lookahead ({k}), got {selection_window}"
+        )
+    if placer.lookahead != k:
+        raise ValueError(
+            f"placer has lookahead {placer.lookahead}, observation has {k}"
+        )
+    if obs.valid.shape[1] % selection_window != 0:
+        raise ValueError(
+            f"candidate table width ({obs.valid.shape[1]}) is not divisible by "
+            f"selection_window ({selection_window})"
+        )
+    has_valid: Bool[Tensor, " B"] = obs.valid.any(dim=1)
+    if not has_valid.all():
+        bins = (~has_valid).nonzero().flatten().tolist()
+        raise ValueError(f"bins {bins} have no valid candidate")
+
+    B = obs.boxes.shape[0]
+    m = selection_window
+    c_item = obs.valid.shape[1] // m
+    device = obs.valid.device
+
+    with torch.no_grad():
+        slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(B, m, c_item)
+        slot_cands: Float32[Tensor, "B m c_item 6"] = obs.candidates.reshape(
+            B, m, c_item, 6
+        )
+
+        # Stage 1: propose one placement per feasible (bin, item_slot) pair
+        # using placer, then score those M afterstates with network.
+        item_feasible: Bool[Tensor, "B m"] = slot_valid.any(dim=2)
+        feasible_pairs: Int64[Tensor, "M 2"] = item_feasible.nonzero()
+        item_bin: Int64[Tensor, " M"] = feasible_pairs[:, 0]
+        item_slot: Int64[Tensor, " M"] = feasible_pairs[:, 1]
+        M = len(feasible_pairs)
+
+        selected_valid: Bool[Tensor, "M c_item"] = slot_valid[item_bin, item_slot]
+        selected_cands: Float32[Tensor, "M c_item 6"] = slot_cands[item_bin, item_slot]
+        cand_pairs: Int64[Tensor, "N_cand 2"] = selected_valid.nonzero()
+        m_row: Int64[Tensor, " N_cand"] = cand_pairs[:, 0]
+        local_idx: Int64[Tensor, " N_cand"] = cand_pairs[:, 1]
+        lengths: Int64[Tensor, " M"] = selected_valid.sum(dim=1)
+        max_cands = int(lengths.max())
+        starts: Int64[Tensor, " M"] = lengths.cumsum(dim=0) - lengths
+
+        pos: Int64[Tensor, " C_pack"] = torch.arange(max_cands, device=device)
+        cand_valid: Bool[Tensor, "M C_pack"] = pos[None, :] < lengths[:, None]
+        flat_pos: Int64[Tensor, "M C_pack"] = (
+            starts[:, None] + pos[None, :]
+        ).clamp_max(len(cand_pairs) - 1)
+        cand_flat_idx: Int64[Tensor, "M C_pack"] = (
+            item_slot[:, None] * c_item + local_idx[flat_pos]
+        )
+        cand_boxes: Float32[Tensor, "M C_pack 6"] = torch.where(
+            cand_valid[:, :, None],
+            selected_cands[m_row[flat_pos], local_idx[flat_pos]],
+            0.0,
+        )
+
+        stage1_chunks: list[Int64[Tensor, " chunk"]] = []
+        for start in range(0, M, chunk_size):
+            rows = slice(start, start + chunk_size)
+            chunk_bins = item_bin[rows]
+            logits = placer(
+                obs.boxes[chunk_bins],
+                obs.count[chunk_bins],
+                obs.items[chunk_bins],
+                item_slot[rows],
+                cand_boxes[rows],
+                cand_valid[rows],
+                bin_size,
+            )
+            best_packed = logits.argmax(dim=-1)
+            stage1_chunks.append(
+                cand_flat_idx[rows].gather(1, best_packed[:, None]).squeeze(1)
+            )
+        stage1_cand: Int64[Tensor, " M"] = torch.cat(stage1_chunks)
+
+        stage1_scores: Float32[Tensor, " M"] = _score_pairs(
+            network, obs, item_bin, stage1_cand, m, bin_size, chunk_size
+        )
+        item_scores: Float32[Tensor, "B m"] = torch.full(
+            (B, m), fill_value=-torch.inf, dtype=torch.float32, device=device
+        )
+        item_scores[item_bin, item_slot] = stage1_scores
+        chosen_item: Int64[Tensor, " B"] = item_scores.argmax(dim=1)
+
+        # Stage 2: score all legal placements of chosen_item with network.
+        every_bin: Int64[Tensor, " B"] = torch.arange(B, device=device)
+        chosen_valid: Bool[Tensor, "B c_item"] = slot_valid[every_bin, chosen_item]
+        stage2_pairs: Int64[Tensor, "N2 2"] = chosen_valid.nonzero()
+        stage2_bin: Int64[Tensor, " N2"] = stage2_pairs[:, 0]
+        stage2_local: Int64[Tensor, " N2"] = stage2_pairs[:, 1]
+        stage2_cand: Int64[Tensor, " N2"] = (
+            chosen_item[stage2_bin] * c_item + stage2_local
+        )
+        stage2_pair_scores: Float32[Tensor, " N2"] = _score_pairs(
+            network, obs, stage2_bin, stage2_cand, m, bin_size, chunk_size
+        )
+
+        stage2_scores: Float32[Tensor, "B c_item"] = torch.full(
+            (B, c_item), fill_value=-torch.inf, dtype=torch.float32, device=device
+        )
+        stage2_scores[stage2_bin, stage2_local] = stage2_pair_scores
+        best_local: Int64[Tensor, " B"] = stage2_scores.argmax(dim=1)
+        return chosen_item * c_item + best_local
 
 
 def greedy_actions(scores: Float32[Tensor, "B C"]) -> Int64[Tensor, " B"]:
