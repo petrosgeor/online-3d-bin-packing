@@ -28,6 +28,7 @@ from binpack3d.policy_iteration.distillation import (
     collect_policy_dataset,
     epsilon_greedy_actions,
 )
+from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
@@ -591,3 +592,273 @@ def test_collect_policy_dataset_invariants(device: str, tmp_path: Path) -> None:
     for field in fields(PolicyDataset):
         assert torch.equal(getattr(again, field.name), getattr(data, field.name))
         assert torch.equal(getattr(loaded, field.name), getattr(data, field.name))
+
+
+def _pack_item_candidates(
+    obs: Observation,
+    item_slot: int,
+    selection_window: int,
+    extra_padding: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack valid landed boxes for ``item_slot`` into ``(B, C, 6)`` + mask."""
+    c_per_item = obs.valid.shape[1] // selection_window
+    start = item_slot * c_per_item
+    stop = start + c_per_item
+    item_cands = obs.candidates[:, start:stop]
+    item_valid = obs.valid[:, start:stop]
+
+    counts = item_valid.sum(dim=1)
+    max_valid = int(counts.max())
+    width = max_valid + extra_padding
+    B = obs.boxes.shape[0]
+    packed = torch.zeros(
+        (B, width, 6), dtype=obs.candidates.dtype, device=obs.boxes.device
+    )
+    mask = torch.zeros((B, width), dtype=torch.bool, device=obs.boxes.device)
+    for b in range(B):
+        valid_rows = item_cands[b][item_valid[b]]
+        n_valid = len(valid_rows)
+        packed[b, :n_valid] = valid_rows
+        mask[b, :n_valid] = True
+    return packed, mask
+
+
+def test_placer_network_symmetries(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=2,
+        generator=UniformGenerator(min_size=0.1, max_size=0.35),
+        seed=0,
+        device=device,
+    )
+    torch.manual_seed(0)
+    model = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=2,
+        num_decoder_layers=2,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+
+    # Empty bins (count == 0 -> n == 0): floor_token keeps attention valid.
+    empty_obs = env.reset()
+    empty_cands, empty_valid = _pack_item_candidates(empty_obs, 0, env.selection_window)
+    active = torch.zeros(3, dtype=torch.int64, device=device)
+    empty_logits = model(
+        empty_obs.boxes,
+        empty_obs.count,
+        empty_obs.items,
+        active,
+        empty_cands,
+        empty_valid,
+        env.bin_size,
+    )
+    assert empty_logits.shape == empty_valid.shape
+    assert empty_logits.dtype == torch.float32
+    assert empty_logits[empty_valid].isfinite().all()
+    assert (empty_logits[~empty_valid] == -torch.inf).all()
+    empty_probs = torch.softmax(empty_logits, dim=-1)
+    assert torch.allclose(
+        empty_probs.sum(dim=-1), torch.ones(3, device=device), atol=1e-5
+    )
+    assert (empty_probs[~empty_valid] == 0).all()
+
+    # Step into non-empty bins.
+    rng = torch.Generator().manual_seed(0)
+    obs = empty_obs
+    for _ in range(3):
+        obs, _, _ = env.step(random_actions(obs, rng))
+    cands, valid = _pack_item_candidates(obs, 0, env.selection_window)
+
+    logits = model(obs.boxes, obs.count, obs.items, active, cands, valid, env.bin_size)
+    assert logits[valid].isfinite().all()
+    assert (logits[~valid] == -torch.inf).all()
+    probs = torch.softmax(logits, dim=-1)
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(3, device=device), atol=1e-5)
+    assert (probs[~valid] == 0).all()
+
+    # Invariant to placed-box order.
+    perm_rng = torch.Generator().manual_seed(1)
+    perm_boxes = obs.boxes.clone()
+    for b in range(3):
+        c = int(obs.count[b])
+        perm_boxes[b, :c] = obs.boxes[b, torch.randperm(c, generator=perm_rng)]
+    assert torch.allclose(
+        model(perm_boxes, obs.count, obs.items, active, cands, valid, env.bin_size)[
+            valid
+        ],
+        logits[valid],
+        atol=1e-5,
+    )
+
+    # Invariant to trailing box padding rows.
+    padded_boxes = torch.cat([obs.boxes, torch.zeros_like(obs.boxes)], dim=1)
+    assert torch.allclose(
+        model(padded_boxes, obs.count, obs.items, active, cands, valid, env.bin_size)[
+            valid
+        ],
+        logits[valid],
+        atol=1e-5,
+    )
+
+    # Invariant to permuting all k items while tracking active_item.
+    perm_items = obs.items.clone()
+    tracked_active = torch.empty_like(active)
+    for b in range(3):
+        p = torch.randperm(4, generator=perm_rng)
+        perm_items[b] = obs.items[b, p]
+        tracked_active[b] = int((p == int(active[b])).nonzero().item())
+    assert torch.allclose(
+        model(
+            obs.boxes, obs.count, perm_items, tracked_active, cands, valid, env.bin_size
+        )[valid],
+        logits[valid],
+        atol=1e-5,
+    )
+
+    # Sensitive to which slot is marked as active_item.
+    other_active = torch.ones(3, dtype=torch.int64, device=device)
+    other_logits = model(
+        obs.boxes, obs.count, obs.items, other_active, cands, valid, env.bin_size
+    )
+    assert not torch.allclose(other_logits[valid], logits[valid], atol=1e-4)
+
+    # Equivariant to permuting candidates along C.
+    cand_perm = torch.randperm(cands.shape[1], generator=perm_rng).to(device)
+    perm_logits = model(
+        obs.boxes,
+        obs.count,
+        obs.items,
+        active,
+        cands[:, cand_perm],
+        valid[:, cand_perm],
+        env.bin_size,
+    )
+    expected_perm = logits[:, cand_perm]
+    assert (perm_logits[~valid[:, cand_perm]] == -torch.inf).all()
+    assert torch.allclose(
+        perm_logits[valid[:, cand_perm]], expected_perm[valid[:, cand_perm]], atol=1e-5
+    )
+
+    # Strict candidate independence: changing invalid padding or appending
+    # extra invalid columns does not change valid logits.
+    mut_cands = cands.clone()
+    mut_cands[~valid] = 0.75
+    mut_cands = torch.cat([mut_cands, torch.full((3, 4, 6), 0.5, device=device)], dim=1)
+    mut_valid = torch.cat(
+        [valid, torch.zeros((3, 4), dtype=torch.bool, device=device)], dim=1
+    )
+    mut_logits = model(
+        obs.boxes, obs.count, obs.items, active, mut_cands, mut_valid, env.bin_size
+    )
+    assert torch.allclose(
+        mut_logits[:, : cands.shape[1]][valid], logits[valid], atol=1e-5
+    )
+
+    # Strict candidate independence: changing valid candidate 0 does not affect
+    # any other valid candidate's logit.
+    shifted_cands = cands.clone()
+    shifted_cands[:, 0] = shifted_cands[:, 0] + 0.1
+    shifted_logits = model(
+        obs.boxes, obs.count, obs.items, active, shifted_cands, valid, env.bin_size
+    )
+    other_valid = valid.clone()
+    other_valid[:, 0] = False
+    assert torch.allclose(shifted_logits[other_valid], logits[other_valid], atol=1e-5)
+
+    # Identical in train and eval modes (no dropout).
+    model.eval()
+    eval_logits = model(
+        obs.boxes, obs.count, obs.items, active, cands, valid, env.bin_size
+    )
+    assert torch.allclose(eval_logits[valid], logits[valid], atol=1e-5)
+
+
+def test_placer_network_gradients_and_validation(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=3,
+        bin_size=BIN_SIZE,
+        max_items=8,
+        lookahead=4,
+        selection_window=1,
+        generator=UniformGenerator(min_size=0.1, max_size=0.35),
+        seed=2,
+        device=device,
+    )
+    rng = torch.Generator().manual_seed(2)
+    obs = env.reset()
+    for _ in range(2):
+        obs, _, _ = env.step(random_actions(obs, rng))
+    cands, valid = _pack_item_candidates(obs, 0, env.selection_window)
+    active = torch.zeros(3, dtype=torch.int64, device=device)
+
+    torch.manual_seed(0)
+    model = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=2,
+        num_decoder_layers=2,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    logits = model(obs.boxes, obs.count, obs.items, active, cands, valid, env.bin_size)
+    log_probs = torch.log_softmax(logits, dim=-1)
+    # Uniform target over valid candidates, avoiding 0 * (-inf) on padding.
+    weights = valid.float() / valid.sum(dim=-1, keepdim=True).float()
+    loss = (
+        -torch.where(valid, weights * log_probs, torch.zeros_like(log_probs))
+        .sum(dim=-1)
+        .mean()
+    )
+    loss.backward()
+
+    for name, param in model.named_parameters():
+        assert param.grad is not None, f"missing gradient for {name}"
+        assert param.grad.isfinite().all(), f"non-finite gradient for {name}"
+
+    with pytest.raises(ValueError):
+        model(
+            obs.boxes,
+            obs.count,
+            obs.items,
+            torch.tensor([-1, 0, 0], device=device),
+            cands,
+            valid,
+            env.bin_size,
+        )
+    with pytest.raises(ValueError):
+        model(
+            obs.boxes,
+            obs.count,
+            obs.items,
+            torch.tensor([4, 0, 0], device=device),
+            cands,
+            valid,
+            env.bin_size,
+        )
+    with pytest.raises(ValueError):
+        model(
+            obs.boxes, obs.count, obs.items[:, :3], active, cands, valid, env.bin_size
+        )
+    with pytest.raises(ValueError):
+        model(
+            obs.boxes,
+            torch.tensor([-1, 0, 0], device=device),
+            obs.items,
+            active,
+            cands,
+            valid,
+            env.bin_size,
+        )
+    with pytest.raises(ValueError):
+        PlacerNetwork(lookahead=0)
+    with pytest.raises(ValueError):
+        PlacerNetwork(lookahead=4, width=15, num_heads=4)
+    with pytest.raises(ValueError):
+        PlacerNetwork(lookahead=4, num_encoder_layers=0)
+    with pytest.raises(ValueError):
+        PlacerNetwork(lookahead=4, num_decoder_layers=0)
