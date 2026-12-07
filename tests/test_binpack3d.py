@@ -13,11 +13,13 @@ from binpack3d.env.candidates import landed_candidates, landing_heights
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.env.indexing import candidate_parts_from_index
+from binpack3d.env.placement import append_item
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies.random import random_actions
 from binpack3d.policy_iteration.acting import (
     greedy_actions,
     one_step_scores,
+    placer_item_candidates,
     sequential_actions,
 )
 from binpack3d.policy_iteration.collection import (
@@ -31,6 +33,10 @@ from binpack3d.policy_iteration.distillation import (
     PolicyDataset,
     collect_policy_dataset,
     epsilon_greedy_actions,
+)
+from binpack3d.policy_iteration.lookahead import (
+    box_lookahead_actions,
+    box_lookahead_scores,
 )
 from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.placer_training import (
@@ -1369,3 +1375,477 @@ def test_train_with_placer_smoke(device: str, tmp_path: Path) -> None:
         assert torch.equal(param, placer_before[name])
         assert param.grad is None
     assert {p.name for p in ckpt_dir.iterdir()} == {"network_round_2.pt", "network.pt"}
+
+
+def _oracle_box_lookahead(
+    network: ValueNetwork,
+    placer: PlacerNetwork,
+    obs: Observation,
+    selection_window: int,
+    bin_size: torch.Tensor,
+    tolerance: float,
+    mean_item: torch.Tensor,
+    depth: int,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Exact recursive Python tree oracle for certainty-equivalent box lookahead."""
+    B = obs.boxes.shape[0]
+    m = selection_window
+    device = obs.valid.device
+    c_item = obs.valid.shape[1] // m
+    scores = torch.full((B, m), -torch.inf, dtype=torch.float32, device=device)
+    root_candidates = torch.full((B, m), -1, dtype=torch.int64, device=device)
+    zeros_1 = torch.zeros(1, dtype=torch.int64, device=device)
+    dead_branches = 0
+
+    def eval_subtree(
+        s_boxes: torch.Tensor,
+        s_count: torch.Tensor,
+        s_items: torch.Tensor,
+        cum_reward: float,
+        tau: int,
+    ) -> float:
+        nonlocal dead_branches
+        sim_items = append_item(s_items[:, :-1, :], mean_item.unsqueeze(0))
+        cands, valid = landed_candidates(
+            s_boxes, s_count, sim_items[:, :m], bin_size, tolerance
+        )
+        if not valid.any():
+            dead_branches += 1
+            return cum_reward
+        sim_obs = Observation(s_boxes, s_count, sim_items, cands, valid)
+        slot_valid = valid.reshape(m, c_item)
+        best = -float("inf")
+        for u in range(m):
+            if not slot_valid[u].any():
+                continue
+            cand = placer_actions(
+                placer, sim_obs, bin_size, item_slot=u, selection_window=m
+            )
+            nb, nc, ni, r_tau = candidate_afterstates(
+                sim_obs, zeros_1, cand, m, bin_size
+            )
+            new_cum = cum_reward + float(r_tau[0])
+            if tau == depth - 1:
+                val = new_cum + float(network(nb, nc, ni, bin_size)[0])
+            else:
+                val = eval_subtree(nb, nc, ni, new_cum, tau + 1)
+            best = max(best, val)
+        return best
+
+    with torch.no_grad():
+        for b in range(B):
+            single = obs.subset(torch.tensor([b], device=device))
+            slot_valid = single.valid.reshape(m, c_item)
+            for u0 in range(m):
+                if not slot_valid[u0].any():
+                    continue
+                cand = placer_actions(
+                    placer, single, bin_size, item_slot=u0, selection_window=m
+                )
+                root_candidates[b, u0] = cand[0]
+                boxes, count, items, r0 = candidate_afterstates(
+                    single, zeros_1, cand, m, bin_size
+                )
+                if depth == 1:
+                    scores[b, u0] = float(
+                        r0[0] + network(boxes, count, items, bin_size)[0]
+                    )
+                else:
+                    scores[b, u0] = eval_subtree(boxes, count, items, float(r0[0]), 1)
+
+    return scores, root_candidates, dead_branches
+
+
+def test_box_lookahead(device: str) -> None:
+    # 1. Exact recursive Python tree oracle for depth = 1, 2, 3 (m = 2 and m = 3).
+    gen = UniformGenerator(min_size=0.15, max_size=0.35)
+    mean_item = torch.full((3,), 0.25, dtype=torch.float32, device=device)
+
+    for m in (2, 3):
+        env = BinPackingEnv(
+            batch_size=2,
+            bin_size=BIN_SIZE,
+            max_items=8,
+            lookahead=3,
+            selection_window=m,
+            generator=gen,
+            seed=10 + m,
+            device=device,
+        )
+        obs = env.reset()
+        rng = torch.Generator().manual_seed(20 + m)
+        for _ in range(2):
+            obs, _, _ = env.step(random_actions(obs, rng))
+
+        torch.manual_seed(m)
+        network = ValueNetwork(3, m, width=16, feedforward_width=32).to(device)
+        placer = PlacerNetwork(
+            lookahead=3,
+            width=16,
+            num_encoder_layers=1,
+            num_decoder_layers=1,
+            num_heads=4,
+            feedforward_width=32,
+        ).to(device)
+        network.eval()
+        placer.eval()
+
+        scores_by_depth: dict[int, torch.Tensor] = {}
+        roots_by_depth: dict[int, torch.Tensor] = {}
+        actions_by_depth: dict[int, torch.Tensor] = {}
+
+        for depth in (1, 2, 3):
+            actual_scores, actual_roots = box_lookahead_scores(
+                network=network,
+                placer=placer,
+                obs=obs,
+                selection_window=m,
+                bin_size=env.bin_size,
+                tolerance=env.tolerance,
+                mean_item=mean_item,
+                depth=depth,
+                score_chunk=5,
+                search_chunk=3,
+            )
+            actual_actions = box_lookahead_actions(
+                network=network,
+                placer=placer,
+                obs=obs,
+                selection_window=m,
+                bin_size=env.bin_size,
+                tolerance=env.tolerance,
+                mean_item=mean_item,
+                depth=depth,
+                score_chunk=5,
+                search_chunk=3,
+            )
+            expected_scores, expected_roots, _ = _oracle_box_lookahead(
+                network,
+                placer,
+                obs,
+                m,
+                env.bin_size,
+                env.tolerance,
+                mean_item,
+                depth,
+            )
+            assert actual_scores.shape == (2, m)
+            assert actual_roots.shape == (2, m)
+            assert torch.equal(actual_roots, expected_roots)
+            finite = expected_scores.isfinite()
+            assert torch.equal(actual_scores.isfinite(), finite)
+            assert torch.allclose(
+                actual_scores[finite], expected_scores[finite], atol=1e-5
+            )
+            expected_actions = expected_roots[
+                torch.arange(2, device=device), expected_scores.argmax(dim=1)
+            ]
+            assert torch.equal(actual_actions, expected_actions)
+
+            scores_by_depth[depth] = actual_scores
+            roots_by_depth[depth] = actual_roots
+            actions_by_depth[depth] = actual_actions
+
+        # Multi-step scores genuinely differ from depth = 1.
+        finite_m = scores_by_depth[1].isfinite()
+        assert not torch.allclose(
+            scores_by_depth[2][finite_m], scores_by_depth[1][finite_m], atol=1e-4
+        )
+        assert not torch.allclose(
+            scores_by_depth[3][finite_m], scores_by_depth[2][finite_m], atol=1e-4
+        )
+
+        # Depth 1 matches Stage 1 of sequential_actions.
+        seq_actions = sequential_actions(
+            network,
+            placer,
+            obs,
+            selection_window=m,
+            bin_size=env.bin_size,
+            chunk_size=5,
+        )
+        seq_slots, _, _, _ = candidate_parts_from_index(seq_actions, m, env.max_items)
+        d1_slots, _, _, _ = candidate_parts_from_index(
+            actions_by_depth[1], m, env.max_items
+        )
+        assert torch.equal(d1_slots, seq_slots)
+        all_one_step = one_step_scores(network, obs, m, env.bin_size, chunk_size=16)
+        assert torch.allclose(
+            scores_by_depth[1][finite_m],
+            all_one_step.gather(1, roots_by_depth[1].clamp_min(0))[finite_m],
+            atol=1e-5,
+        )
+
+        # 2. Chunk-size invariance at depth = 2 and depth = 3 (with m = 3).
+        if m == 3:
+            for depth in (2, 3):
+                small_scores, small_roots = box_lookahead_scores(
+                    network=network,
+                    placer=placer,
+                    obs=obs,
+                    selection_window=m,
+                    bin_size=env.bin_size,
+                    tolerance=env.tolerance,
+                    mean_item=mean_item,
+                    depth=depth,
+                    score_chunk=2,
+                    search_chunk=1,
+                )
+                large_scores, large_roots = box_lookahead_scores(
+                    network=network,
+                    placer=placer,
+                    obs=obs,
+                    selection_window=m,
+                    bin_size=env.bin_size,
+                    tolerance=env.tolerance,
+                    mean_item=mean_item,
+                    depth=depth,
+                    score_chunk=1024,
+                    search_chunk=64,
+                )
+                small_actions = box_lookahead_actions(
+                    network=network,
+                    placer=placer,
+                    obs=obs,
+                    selection_window=m,
+                    bin_size=env.bin_size,
+                    tolerance=env.tolerance,
+                    mean_item=mean_item,
+                    depth=depth,
+                    score_chunk=2,
+                    search_chunk=1,
+                )
+                large_actions = box_lookahead_actions(
+                    network=network,
+                    placer=placer,
+                    obs=obs,
+                    selection_window=m,
+                    bin_size=env.bin_size,
+                    tolerance=env.tolerance,
+                    mean_item=mean_item,
+                    depth=depth,
+                    score_chunk=1024,
+                    search_chunk=64,
+                )
+                assert torch.equal(small_roots, large_roots)
+                assert torch.equal(small_scores.isfinite(), large_scores.isfinite())
+                assert torch.allclose(
+                    small_scores[small_scores.isfinite()],
+                    large_scores[large_scores.isfinite()],
+                    atol=1e-5,
+                )
+                assert torch.equal(small_actions, large_actions)
+
+    # 3. Crafted decision separation: depth = 2 flips the chosen root item vs depth = 1.
+    unit_bin = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32, device=device)
+    zero_net = ValueNetwork(3, 2, width=16, feedforward_width=32).to(device)
+    with torch.no_grad():
+        zero_net.value_head.weight.zero_()
+        zero_net.value_head.bias.zero_()
+    placer_m2 = PlacerNetwork(
+        lookahead=3,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    placer_m2.eval()
+
+    sep_boxes = torch.zeros((1, 8, 6), dtype=torch.float32, device=device)
+    sep_count = torch.zeros(1, dtype=torch.int64, device=device)
+    sep_items = torch.tensor(
+        [[[0.55, 1.0, 1.0], [0.35, 1.0, 1.0], [0.65, 1.0, 1.0]]],
+        dtype=torch.float32,
+        device=device,
+    )
+    sep_cands, sep_valid = landed_candidates(
+        sep_boxes, sep_count, sep_items[:, :2], unit_bin, 1e-4
+    )
+    sep_obs = Observation(sep_boxes, sep_count, sep_items, sep_cands, sep_valid)
+    sep_mean = torch.tensor([0.2, 0.2, 0.2], dtype=torch.float32, device=device)
+
+    sep_d1 = box_lookahead_actions(
+        zero_net,
+        placer_m2,
+        sep_obs,
+        2,
+        unit_bin,
+        1e-4,
+        sep_mean,
+        depth=1,
+        score_chunk=8,
+    )
+    sep_d2 = box_lookahead_actions(
+        zero_net,
+        placer_m2,
+        sep_obs,
+        2,
+        unit_bin,
+        1e-4,
+        sep_mean,
+        depth=2,
+        score_chunk=8,
+    )
+    assert not torch.equal(sep_d1, sep_d2)
+    assert int(candidate_parts_from_index(sep_d1, 2, 8)[0].item()) == 0
+    assert int(candidate_parts_from_index(sep_d2, 2, 8)[0].item()) == 1
+
+    # 4. Early termination: dead branches record cumulative reward with no leaf V_theta.
+    bias_net = ValueNetwork(3, 2, width=16, feedforward_width=32).to(device)
+    with torch.no_grad():
+        bias_net.value_head.weight.zero_()
+        bias_net.value_head.bias.fill_(10.0)
+
+    term_boxes = torch.zeros((2, 8, 6), dtype=torch.float32, device=device)
+    term_boxes[0, 0] = torch.tensor([0.0, 0.0, 0.0, 0.5, 1.0, 1.0], device=device)
+    term_count = torch.tensor([1, 0], dtype=torch.int64, device=device)
+    term_items = torch.tensor(
+        [
+            [[0.4, 1.0, 1.0], [0.2, 1.0, 1.0], [0.3, 1.0, 1.0]],
+            [[0.2, 1.0, 1.0], [0.2, 1.0, 1.0], [0.2, 1.0, 1.0]],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    term_mean = torch.tensor([0.25, 1.0, 1.0], dtype=torch.float32, device=device)
+    term_cands, term_valid = landed_candidates(
+        term_boxes, term_count, term_items[:, :2], unit_bin, 1e-4
+    )
+    term_obs = Observation(term_boxes, term_count, term_items, term_cands, term_valid)
+
+    # Confirm depth-1 continuation after root slot 0 in bin 0 has zero legal placements.
+    _, _, root_cands_term = placer_item_candidates(
+        placer_m2, term_obs, selection_window=2, bin_size=unit_bin, chunk_size=4
+    )
+    b0_slot0_cand = root_cands_term[0:1]
+    b0_after_boxes, b0_after_count, b0_after_items, _ = candidate_afterstates(
+        term_obs,
+        torch.zeros(1, dtype=torch.int64, device=device),
+        b0_slot0_cand,
+        2,
+        unit_bin,
+    )
+    b0_sim_items = append_item(b0_after_items[:, :-1, :], term_mean.unsqueeze(0))
+    _, b0_sim_valid = landed_candidates(
+        b0_after_boxes, b0_after_count, b0_sim_items[:, :2], unit_bin, 1e-4
+    )
+    assert not b0_sim_valid.any(dim=1).all()
+
+    for depth in (2, 3):
+        actual_scores, actual_roots = box_lookahead_scores(
+            network=bias_net,
+            placer=placer_m2,
+            obs=term_obs,
+            selection_window=2,
+            bin_size=unit_bin,
+            tolerance=1e-4,
+            mean_item=term_mean,
+            depth=depth,
+            score_chunk=2,
+            search_chunk=1,
+        )
+        expected_scores, expected_roots, dead_branches = _oracle_box_lookahead(
+            bias_net,
+            placer_m2,
+            term_obs,
+            2,
+            unit_bin,
+            1e-4,
+            term_mean,
+            depth,
+        )
+        assert dead_branches >= 1
+        assert torch.equal(actual_roots, expected_roots)
+        assert torch.allclose(actual_scores, expected_scores, atol=1e-5)
+        # Bin 0 slot 0 terminates at tau = 1 with exact cumulative reward 0.4 (no +10.0 leaf V).
+        assert torch.allclose(
+            actual_scores[0, 0], torch.tensor(0.4, device=device), atol=1e-5
+        )
+        # Bin 0 slot 1 reaches leaf at depth = 2 (0.5 + 10.0), dies at tau = 2 at depth = 3 (0.5).
+        expected_slot1 = 10.5 if depth == 2 else 0.5
+        assert torch.allclose(
+            actual_scores[0, 1], torch.tensor(expected_slot1, device=device), atol=1e-5
+        )
+        # Bin 1 stays alive through all depths and adds leaf V = 10.0.
+        assert float(actual_scores[1, 0]) > 10.0
+
+    # 5. placer_item_candidates M == 0 edge case + input validation.
+    empty_valid_obs = Observation(
+        boxes=term_obs.boxes,
+        count=term_obs.count,
+        items=term_obs.items,
+        candidates=term_obs.candidates,
+        valid=torch.zeros_like(term_obs.valid),
+    )
+    eb, es, ec = placer_item_candidates(placer_m2, empty_valid_obs, 2, unit_bin, 4)
+    assert len(eb) == 0 and len(es) == 0 and len(ec) == 0
+    assert (
+        eb.dtype == torch.int64 and es.dtype == torch.int64 and ec.dtype == torch.int64
+    )
+    assert str(eb.device).startswith(device)
+
+    with pytest.raises(ValueError, match="depth"):
+        box_lookahead_scores(
+            bias_net, placer_m2, term_obs, 2, unit_bin, 1e-4, term_mean, 0, 4, 4
+        )
+    with pytest.raises(ValueError, match="search_chunk"):
+        box_lookahead_scores(
+            bias_net, placer_m2, term_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 0
+        )
+    with pytest.raises(ValueError, match="score_chunk"):
+        box_lookahead_scores(
+            bias_net, placer_m2, term_obs, 2, unit_bin, 1e-4, term_mean, 2, 0, 4
+        )
+    with pytest.raises(ValueError, match="tolerance"):
+        box_lookahead_scores(
+            bias_net, placer_m2, term_obs, 2, unit_bin, 0.0, term_mean, 2, 4, 4
+        )
+
+    wrong_placer = PlacerNetwork(
+        lookahead=2,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        num_heads=4,
+        feedforward_width=32,
+    ).to(device)
+    with pytest.raises(ValueError, match="placer has lookahead"):
+        box_lookahead_scores(
+            bias_net, wrong_placer, term_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 4
+        )
+
+    wrong_net = ValueNetwork(3, 1, width=16, feedforward_width=32).to(device)
+    with pytest.raises(ValueError, match="selection_window"):
+        box_lookahead_scores(
+            wrong_net, placer_m2, term_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 4
+        )
+
+    # Proper divisor candidate table width (width=2 is divisible by m=2, but != candidate_count).
+    narrow_obs = Observation(
+        boxes=term_obs.boxes,
+        count=term_obs.count,
+        items=term_obs.items,
+        candidates=term_obs.candidates[:, :2],
+        valid=term_obs.valid[:, :2],
+    )
+    with pytest.raises(ValueError, match="candidate table width"):
+        box_lookahead_scores(
+            bias_net, placer_m2, narrow_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 4
+        )
+    with pytest.raises(ValueError, match="candidate table width"):
+        placer_item_candidates(placer_m2, narrow_obs, 2, unit_bin, 4)
+
+    one_invalid_valid = term_obs.valid.clone()
+    one_invalid_valid[1] = False
+    one_invalid_obs = Observation(
+        boxes=term_obs.boxes,
+        count=term_obs.count,
+        items=term_obs.items,
+        candidates=term_obs.candidates,
+        valid=one_invalid_valid,
+    )
+    with pytest.raises(ValueError, match="no valid candidate"):
+        box_lookahead_actions(
+            bias_net, placer_m2, one_invalid_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 4
+        )

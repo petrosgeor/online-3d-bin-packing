@@ -6,6 +6,7 @@ from torch import Tensor
 
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.environment import Observation
+from binpack3d.env.indexing import candidate_count
 from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
 
@@ -98,6 +99,115 @@ def one_step_scores(
     return scores
 
 
+def placer_item_candidates(
+    placer: PlacerNetwork,
+    obs: Observation,
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    chunk_size: int,
+) -> tuple[Int64[Tensor, " M"], Int64[Tensor, " M"], Int64[Tensor, " M"]]:
+    """Pick one placement candidate per feasible ``(bin, item_slot)`` pair.
+
+    Packs the valid candidates of all feasible ``(bin, item_slot)`` pairs into
+    a compact CSR-style padded batch and scores them with ``placer`` in chunks
+    of ``chunk_size``. Returns ``(item_bin, item_slot, flat_candidate_index)``
+    of length ``M``. When ``M == 0``, returns three empty ``int64`` tensors on
+    ``obs.valid.device``.
+
+    Runs without gradients. ``placer`` and ``bin_size`` must be on the device
+    of ``obs``.
+
+    Raises:
+        ValueError: if ``chunk_size < 1``, ``selection_window`` is not in
+            ``1..k``, ``placer.lookahead != k``, or ``obs.valid.shape[1]`` does
+            not equal ``candidate_count(selection_window, max_items)``.
+    """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
+    k = obs.items.shape[1]
+    if not 1 <= selection_window <= k:
+        raise ValueError(
+            f"selection_window must be in 1..lookahead ({k}), got {selection_window}"
+        )
+    if placer.lookahead != k:
+        raise ValueError(
+            f"placer has lookahead {placer.lookahead}, observation has {k}"
+        )
+    expected_c = candidate_count(selection_window, obs.boxes.shape[1])
+    if obs.valid.shape[1] != expected_c:
+        raise ValueError(
+            f"candidate table width ({obs.valid.shape[1]}) does not match "
+            f"expected {expected_c} for selection_window={selection_window} "
+            f"and max_items={obs.boxes.shape[1]}"
+        )
+
+    B = obs.boxes.shape[0]
+    m = selection_window
+    c_item = expected_c // m
+    device = obs.valid.device
+
+    with torch.no_grad():
+        slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(B, m, c_item)
+        slot_cands: Float32[Tensor, "B m c_item 6"] = obs.candidates.reshape(
+            B, m, c_item, 6
+        )
+
+        item_feasible: Bool[Tensor, "B m"] = slot_valid.any(dim=2)
+        feasible_pairs: Int64[Tensor, "M 2"] = item_feasible.nonzero()
+        item_bin: Int64[Tensor, " M"] = feasible_pairs[:, 0]
+        item_slot: Int64[Tensor, " M"] = feasible_pairs[:, 1]
+        M = len(feasible_pairs)
+        if M == 0:
+            empty: Int64[Tensor, " M"] = torch.empty(
+                0, dtype=torch.int64, device=device
+            )
+            return item_bin, item_slot, empty
+
+        selected_valid: Bool[Tensor, "M c_item"] = slot_valid[item_bin, item_slot]
+        cand_pairs: Int64[Tensor, "N_cand 2"] = selected_valid.nonzero()
+        m_row: Int64[Tensor, " N_cand"] = cand_pairs[:, 0]
+        local_idx: Int64[Tensor, " N_cand"] = cand_pairs[:, 1]
+        lengths: Int64[Tensor, " M"] = selected_valid.sum(dim=1)
+        max_cands = int(lengths.max())
+        starts: Int64[Tensor, " M"] = lengths.cumsum(dim=0) - lengths
+
+        pos: Int64[Tensor, " C_pack"] = torch.arange(max_cands, device=device)
+        cand_valid: Bool[Tensor, "M C_pack"] = pos[None, :] < lengths[:, None]
+        flat_pos: Int64[Tensor, "M C_pack"] = (
+            starts[:, None] + pos[None, :]
+        ).clamp_max(len(cand_pairs) - 1)
+        cand_flat_idx: Int64[Tensor, "M C_pack"] = (
+            item_slot[:, None] * c_item + local_idx[flat_pos]
+        )
+        valid_cands: Float32[Tensor, "N_cand 6"] = slot_cands[
+            item_bin[m_row], item_slot[m_row], local_idx
+        ]
+        cand_boxes: Float32[Tensor, "M C_pack 6"] = torch.where(
+            cand_valid[:, :, None],
+            valid_cands[flat_pos],
+            0.0,
+        )
+
+        picked_chunks: list[Int64[Tensor, " chunk"]] = []
+        for start in range(0, M, chunk_size):
+            rows = slice(start, start + chunk_size)
+            chunk_bins = item_bin[rows]
+            logits = placer(
+                obs.boxes[chunk_bins],
+                obs.count[chunk_bins],
+                obs.items[chunk_bins],
+                item_slot[rows],
+                cand_boxes[rows],
+                cand_valid[rows],
+                bin_size,
+            )
+            best_packed = logits.argmax(dim=-1)
+            picked_chunks.append(
+                cand_flat_idx[rows].gather(1, best_packed[:, None]).squeeze(1)
+            )
+        return item_bin, item_slot, torch.cat(picked_chunks)
+
+
 def sequential_actions(
     network: ValueNetwork,
     placer: PlacerNetwork,
@@ -121,90 +231,25 @@ def sequential_actions(
     Raises:
         ValueError: if ``chunk_size < 1``, ``selection_window`` is not in
             ``1..k``, ``placer.lookahead`` does not match ``k``, the candidate
-            table width is not divisible by ``selection_window``, or any bin has
-            no valid candidate.
+            table width does not match ``candidate_count(selection_window,
+            max_items)``, or any bin has no valid candidate.
     """
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
-    k = obs.items.shape[1]
-    if not 1 <= selection_window <= k:
-        raise ValueError(
-            f"selection_window must be in 1..lookahead ({k}), got {selection_window}"
-        )
-    if placer.lookahead != k:
-        raise ValueError(
-            f"placer has lookahead {placer.lookahead}, observation has {k}"
-        )
-    if obs.valid.shape[1] % selection_window != 0:
-        raise ValueError(
-            f"candidate table width ({obs.valid.shape[1]}) is not divisible by "
-            f"selection_window ({selection_window})"
-        )
-    has_valid: Bool[Tensor, " B"] = obs.valid.any(dim=1)
-    if not has_valid.all():
-        bins = (~has_valid).nonzero().flatten().tolist()
-        raise ValueError(f"bins {bins} have no valid candidate")
-
-    B = obs.boxes.shape[0]
-    m = selection_window
-    c_item = obs.valid.shape[1] // m
-    device = obs.valid.device
-
     with torch.no_grad():
-        slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(B, m, c_item)
-        slot_cands: Float32[Tensor, "B m c_item 6"] = obs.candidates.reshape(
-            B, m, c_item, 6
-        )
-
         # Stage 1: propose one placement per feasible (bin, item_slot) pair
         # using placer, then score those M afterstates with network.
-        item_feasible: Bool[Tensor, "B m"] = slot_valid.any(dim=2)
-        feasible_pairs: Int64[Tensor, "M 2"] = item_feasible.nonzero()
-        item_bin: Int64[Tensor, " M"] = feasible_pairs[:, 0]
-        item_slot: Int64[Tensor, " M"] = feasible_pairs[:, 1]
-        M = len(feasible_pairs)
-
-        selected_valid: Bool[Tensor, "M c_item"] = slot_valid[item_bin, item_slot]
-        selected_cands: Float32[Tensor, "M c_item 6"] = slot_cands[item_bin, item_slot]
-        cand_pairs: Int64[Tensor, "N_cand 2"] = selected_valid.nonzero()
-        m_row: Int64[Tensor, " N_cand"] = cand_pairs[:, 0]
-        local_idx: Int64[Tensor, " N_cand"] = cand_pairs[:, 1]
-        lengths: Int64[Tensor, " M"] = selected_valid.sum(dim=1)
-        max_cands = int(lengths.max())
-        starts: Int64[Tensor, " M"] = lengths.cumsum(dim=0) - lengths
-
-        pos: Int64[Tensor, " C_pack"] = torch.arange(max_cands, device=device)
-        cand_valid: Bool[Tensor, "M C_pack"] = pos[None, :] < lengths[:, None]
-        flat_pos: Int64[Tensor, "M C_pack"] = (
-            starts[:, None] + pos[None, :]
-        ).clamp_max(len(cand_pairs) - 1)
-        cand_flat_idx: Int64[Tensor, "M C_pack"] = (
-            item_slot[:, None] * c_item + local_idx[flat_pos]
+        item_bin, item_slot, stage1_cand = placer_item_candidates(
+            placer, obs, selection_window, bin_size, chunk_size
         )
-        cand_boxes: Float32[Tensor, "M C_pack 6"] = torch.where(
-            cand_valid[:, :, None],
-            selected_cands[m_row[flat_pos], local_idx[flat_pos]],
-            0.0,
-        )
+        has_valid: Bool[Tensor, " B"] = obs.valid.any(dim=1)
+        if not has_valid.all():
+            bins = (~has_valid).nonzero().flatten().tolist()
+            raise ValueError(f"bins {bins} have no valid candidate")
 
-        stage1_chunks: list[Int64[Tensor, " chunk"]] = []
-        for start in range(0, M, chunk_size):
-            rows = slice(start, start + chunk_size)
-            chunk_bins = item_bin[rows]
-            logits = placer(
-                obs.boxes[chunk_bins],
-                obs.count[chunk_bins],
-                obs.items[chunk_bins],
-                item_slot[rows],
-                cand_boxes[rows],
-                cand_valid[rows],
-                bin_size,
-            )
-            best_packed = logits.argmax(dim=-1)
-            stage1_chunks.append(
-                cand_flat_idx[rows].gather(1, best_packed[:, None]).squeeze(1)
-            )
-        stage1_cand: Int64[Tensor, " M"] = torch.cat(stage1_chunks)
+        B = obs.boxes.shape[0]
+        m = selection_window
+        c_item = obs.valid.shape[1] // m
+        device = obs.valid.device
+        slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(B, m, c_item)
 
         stage1_scores: Float32[Tensor, " M"] = _score_pairs(
             network, obs, item_bin, stage1_cand, m, bin_size, chunk_size
