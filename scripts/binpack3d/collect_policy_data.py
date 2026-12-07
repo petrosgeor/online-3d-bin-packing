@@ -19,12 +19,12 @@ from typing import Any
 
 import torch
 
-from binpack3d.env.environment import BinPackingEnv
-from binpack3d.env.generators import UniformGenerator
-from binpack3d.policy_iteration.distillation import (
+from binpack3d.distillation.dataset import (
     PolicyDataset,
     collect_policy_dataset,
 )
+from binpack3d.env.environment import BinPackingEnv
+from binpack3d.env.generators import UniformGenerator
 from binpack3d.policy_iteration.value import ValueNetwork
 
 DATA_ROOT = Path("runs/binpack3d/policy-data")

@@ -7,7 +7,7 @@ from torch import Tensor
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.environment import Observation
 from binpack3d.env.indexing import candidate_count
-from binpack3d.policy_iteration.placer import PlacerNetwork
+from binpack3d.policies.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
 
 

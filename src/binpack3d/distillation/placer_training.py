@@ -9,11 +9,11 @@ from torch import Tensor
 from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 
+from binpack3d.distillation.dataset import PolicyDataset
 from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import Observation
 from binpack3d.evaluation import EvaluationSet, evaluate
-from binpack3d.policy_iteration.distillation import PolicyDataset
-from binpack3d.policy_iteration.placer import PlacerNetwork
+from binpack3d.policies.placer import PlacerNetwork
 
 TIE_TOLERANCE = 1e-6
 """Two teacher Q_1 scores within this gap count as tied."""

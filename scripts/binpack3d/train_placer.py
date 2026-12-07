@@ -17,12 +17,12 @@ import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.tensorboard import SummaryWriter
 
+from binpack3d.distillation.dataset import PolicyDataset
+from binpack3d.distillation.placer_training import train_placer
 from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.evaluation import EvaluationSet
-from binpack3d.policy_iteration.distillation import PolicyDataset
-from binpack3d.policy_iteration.placer import PlacerNetwork
-from binpack3d.policy_iteration.placer_training import train_placer
+from binpack3d.policies.placer import PlacerNetwork
 
 DEFAULT_DATA_DIR = Path("runs/binpack3d/policy-data/pallet-2m-k10-m1")
 

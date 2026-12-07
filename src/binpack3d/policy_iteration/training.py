@@ -11,6 +11,7 @@ from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.policies import Policy
+from binpack3d.policies.placer import PlacerNetwork
 from binpack3d.policy_iteration.acting import (
     greedy_actions,
     one_step_scores,
@@ -21,7 +22,6 @@ from binpack3d.policy_iteration.collection import (
     collect_rollout,
     value_dataset,
 )
-from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
 
 

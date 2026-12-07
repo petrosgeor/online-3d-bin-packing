@@ -7,7 +7,7 @@
 # 3 configurations in all.
 #
 # Run it inside tmux so it outlives the terminal:
-#   tmux new-session -d -s binpack3d-lookahead-ablation -n eval scripts/binpack3d/run_lookahead_ablation.sh
+#   tmux new-session -d -s binpack3d-lookahead-ablation -n eval scripts/binpack3d/experiments/run_lookahead_ablation.sh
 #
 # Configuration <tag> writes runs/binpack3d/lookahead-pallet-2m-k10-m10/<tag>/result.json.
 # Its output goes to <tag>.log next to the folder while it runs, and then moves
@@ -15,7 +15,7 @@
 # A configuration that fails does not stop the queue; every exit code is
 # printed at the end.
 set -uo pipefail
-cd "$(dirname "$0")/../.." || exit 1
+cd "$(dirname "$0")/../../.." || exit 1
 
 RUN_DIR="runs/binpack3d/pallet-2m-k10/m10"
 EXPERIMENT="lookahead-pallet-2m-k10-m10"

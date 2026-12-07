@@ -3,14 +3,14 @@
 # selection window m = 1, 2, 3, 400 rounds each.
 #
 # Run it inside tmux so it outlives the terminal:
-#   tmux new-session -d -s binpack3d-m-ablation -n train scripts/binpack3d/run_m_ablation.sh
+#   tmux new-session -d -s binpack3d-m-ablation -n train scripts/binpack3d/experiments/run_m_ablation.sh
 #
 # Run m writes runs/binpack3d/m-ablation-k6/m<m>/. Its output goes to
 # m<m>.log next to the run while it trains, and then moves into the run as
 # train.log. A run whose folder exists is skipped. A run that fails does not
 # stop the queue; every run's exit code is printed at the end.
 set -uo pipefail
-cd "$(dirname "$0")/../.." || exit 1
+cd "$(dirname "$0")/../../.." || exit 1
 
 LOOKAHEAD=6
 ROUNDS=400

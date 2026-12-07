@@ -9,8 +9,8 @@ from binpack3d.env.candidates import landed_candidates
 from binpack3d.env.environment import Observation
 from binpack3d.env.indexing import candidate_count
 from binpack3d.env.placement import append_item
+from binpack3d.policies.placer import PlacerNetwork
 from binpack3d.policy_iteration.acting import placer_item_candidates
-from binpack3d.policy_iteration.placer import PlacerNetwork
 from binpack3d.policy_iteration.value import ValueNetwork
 
 

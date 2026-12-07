@@ -12,7 +12,6 @@ with the mean item ``(min_size + max_size) / 2`` snapped to the lattice. With
 
 import argparse
 import json
-import math
 import subprocess
 import time
 from datetime import datetime
@@ -26,8 +25,8 @@ from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import Observation
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.evaluation import EvaluationSet, evaluate
-from binpack3d.policy_iteration.lookahead import box_lookahead_actions
-from binpack3d.policy_iteration.placer import PlacerNetwork
+from binpack3d.planning.lookahead import box_lookahead_actions
+from binpack3d.policies.placer import load_placer
 from binpack3d.policy_iteration.value import ValueNetwork
 
 DEFAULT_RUN_DIR = Path("runs/binpack3d/pallet-2m-k10/m10")
@@ -45,49 +44,6 @@ def git_commit() -> tuple[str, bool]:
         check=True,
     ).stdout.strip()
     return commit, changes != ""
-
-
-def load_placer(
-    checkpoint_path: Path,
-    lookahead: int,
-    bin_size: tuple[float, float, float],
-    device: str,
-) -> PlacerNetwork:
-    """Load a frozen ``PlacerNetwork`` from ``checkpoint_path`` and check its config."""
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(f"placer checkpoint not found: {checkpoint_path}")
-    config_path = checkpoint_path.parent / "config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"placer config not found: {config_path}")
-
-    cfg = json.loads(config_path.read_text())
-    placer_lookahead = int(cfg["lookahead"])
-    if placer_lookahead != lookahead:
-        raise ValueError(
-            f"placer has lookahead {placer_lookahead}, run requested {lookahead}"
-        )
-    placer_bin = cfg["bin_size"]
-    if len(placer_bin) != 3 or not all(
-        math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-6)
-        for a, b in zip(placer_bin, bin_size)
-    ):
-        raise ValueError(
-            f"placer has bin_size {tuple(placer_bin)}, run requested {bin_size}"
-        )
-
-    placer = PlacerNetwork(
-        lookahead=placer_lookahead,
-        width=int(cfg["width"]),
-        num_encoder_layers=int(cfg["enc_layers"]),
-        num_decoder_layers=int(cfg["dec_layers"]),
-        num_heads=int(cfg["num_heads"]),
-        feedforward_width=int(cfg["feedforward_width"]),
-    ).to(device)
-    state_dict = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    placer.load_state_dict(state_dict)
-    placer.eval()
-    placer.requires_grad_(False)
-    return placer
 
 
 def main(

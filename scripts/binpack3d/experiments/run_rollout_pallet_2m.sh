@@ -1,29 +1,28 @@
 #!/usr/bin/env bash
-# Evaluate rollout planning on the trained k = 6, m = 1 value network
-# (runs/binpack3d/m-ablation-k6/m1), one configuration after another.
-# Depth H = 0 is the one-step greedy policy. For each depth H = 1..4, the
-# imagined arrivals are either the mean item (certainty equivalence, tag
-# d<H>-ce) or M = 1, 2, 4, 8 sampled sequences (tag d<H>-m<M>). Only the 8 best
-# root candidates by one-step score are rolled out; inside the rollout the
-# greedy base policy scores every candidate. 21 configurations in all.
+# Evaluate certainty-equivalence rollout planning on the trained 2 m pallet
+# value network (runs/binpack3d/pallet-2m-k6/m1, k = 6, m = 1, max_items = 240),
+# one configuration after another.
+# Depth H = 0 is the one-step greedy policy. For each depth H = 1..4, every
+# imagined arrival is the mean item (0.25, 0.25, 0.25) (certainty equivalence,
+# tag d<H>-ce). Only the 8 best root candidates by one-step score are rolled
+# out; inside the rollout the greedy base policy scores every candidate.
+# 5 configurations in all.
 #
 # Run it inside tmux so it outlives the terminal:
-#   tmux new-session -d -s binpack3d-rollout-ablation -n eval scripts/binpack3d/run_rollout_ablation.sh
+#   tmux new-session -d -s binpack3d-rollout-pallet-2m -n eval scripts/binpack3d/experiments/run_rollout_pallet_2m.sh
 #
-# Configuration <tag> writes runs/binpack3d/rollout-ablation-k6-m1/<tag>/result.json.
+# Configuration <tag> writes runs/binpack3d/rollout-pallet-2m-k6-m1/<tag>/result.json.
 # Its output goes to <tag>.log next to the folder while it runs, and then moves
 # into the folder as eval.log. A configuration whose folder exists is skipped.
 # A configuration that fails does not stop the queue; every exit code is
 # printed at the end.
 set -uo pipefail
-cd "$(dirname "$0")/../.." || exit 1
+cd "$(dirname "$0")/../../.." || exit 1
 
-RUN_DIR="runs/binpack3d/m-ablation-k6/m1"
-EXPERIMENT="rollout-ablation-k6-m1"
+RUN_DIR="runs/binpack3d/pallet-2m-k6/m1"
+EXPERIMENT="rollout-pallet-2m-k6-m1"
 TOP_K=8
 DEPTHS=(1 2 3 4)
-MC_SAMPLES=(1 2 4 8)
-ROLLOUT_SEED=0
 tags=()
 declare -A exit_code
 
@@ -57,10 +56,6 @@ run_config d0 --depth 0
 for d in "${DEPTHS[@]}"; do
   run_config "d${d}-ce" --depth "${d}" --certainty-equivalent --samples 1 \
     --top-k "${TOP_K}"
-  for m in "${MC_SAMPLES[@]}"; do
-    run_config "d${d}-m${m}" --depth "${d}" --samples "${m}" \
-      --top-k "${TOP_K}" --rollout-seed "${ROLLOUT_SEED}"
-  done
 done
 
 echo "=== All configurations finished ($(date)) ==="

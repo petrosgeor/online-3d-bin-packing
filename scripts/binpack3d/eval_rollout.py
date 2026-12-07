@@ -28,8 +28,8 @@ from binpack3d.env.generators import (
     UniformGenerator,
 )
 from binpack3d.evaluation import EvaluationSet, evaluate
+from binpack3d.planning.rollout import rollout_scores
 from binpack3d.policy_iteration.acting import greedy_actions, one_step_scores
-from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.value import ValueNetwork
 
 DEFAULT_RUN_DIR = Path("runs/binpack3d/m-ablation-k6/m1")

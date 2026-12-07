@@ -1,6 +1,7 @@
 """Core invariant and smoke tests for binpack3d."""
 
 import functools
+import json
 from dataclasses import fields
 from pathlib import Path
 
@@ -8,6 +9,19 @@ import pytest
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from binpack3d.distillation.dataset import (
+    CollectionStats,
+    PolicyDataset,
+    collect_policy_dataset,
+    epsilon_greedy_actions,
+)
+from binpack3d.distillation.placer_training import (
+    evaluate_placer_dataset,
+    gather_placer_batch,
+    placer_actions,
+    placer_kl_loss,
+    train_placer,
+)
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.candidates import landed_candidates, landing_heights
 from binpack3d.env.environment import BinPackingEnv, Observation
@@ -15,6 +29,12 @@ from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.env.indexing import candidate_parts_from_index
 from binpack3d.env.placement import append_item
 from binpack3d.evaluation import EvaluationSet, evaluate
+from binpack3d.planning.lookahead import (
+    box_lookahead_actions,
+    box_lookahead_scores,
+)
+from binpack3d.planning.rollout import rollout_scores
+from binpack3d.policies.placer import PlacerNetwork, load_placer
 from binpack3d.policies.random import random_actions
 from binpack3d.policy_iteration.acting import (
     greedy_actions,
@@ -28,25 +48,6 @@ from binpack3d.policy_iteration.collection import (
     collect_rollout,
     value_dataset,
 )
-from binpack3d.policy_iteration.distillation import (
-    CollectionStats,
-    PolicyDataset,
-    collect_policy_dataset,
-    epsilon_greedy_actions,
-)
-from binpack3d.policy_iteration.lookahead import (
-    box_lookahead_actions,
-    box_lookahead_scores,
-)
-from binpack3d.policy_iteration.placer import PlacerNetwork
-from binpack3d.policy_iteration.placer_training import (
-    evaluate_placer_dataset,
-    gather_placer_batch,
-    placer_actions,
-    placer_kl_loss,
-    train_placer,
-)
-from binpack3d.policy_iteration.rollout import rollout_scores
 from binpack3d.policy_iteration.training import train
 from binpack3d.policy_iteration.value import ValueNetwork
 
@@ -1848,4 +1849,71 @@ def test_box_lookahead(device: str) -> None:
     with pytest.raises(ValueError, match="no valid candidate"):
         box_lookahead_actions(
             bias_net, placer_m2, one_invalid_obs, 2, unit_bin, 1e-4, term_mean, 2, 4, 4
+        )
+
+
+def test_load_placer(device: str, tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    placer = PlacerNetwork(
+        lookahead=4,
+        width=16,
+        num_encoder_layers=1,
+        num_decoder_layers=2,
+        num_heads=4,
+        feedforward_width=32,
+    )
+    ckpt_dir = tmp_path / "placer"
+    ckpt_dir.mkdir()
+    ckpt_path = ckpt_dir / "network_best.pt"
+    torch.save(placer.state_dict(), ckpt_path)
+    cfg = {
+        "kind": "placer",
+        "lookahead": 4,
+        "bin_size": list(BIN_SIZE),
+        "width": 16,
+        "enc_layers": 1,
+        "dec_layers": 2,
+        "num_heads": 4,
+        "feedforward_width": 32,
+    }
+    config_path = ckpt_dir / "config.json"
+    config_path.write_text(json.dumps(cfg))
+
+    loaded = load_placer(ckpt_path, lookahead=4, bin_size=BIN_SIZE, device=device)
+    assert not loaded.training
+    assert all(not p.requires_grad for p in loaded.parameters())
+    assert str(next(loaded.parameters()).device).startswith(device)
+
+    boxes = torch.zeros((2, 4, 6), device=device)
+    count = torch.zeros(2, dtype=torch.int64, device=device)
+    items = torch.full((2, 4, 3), 0.2, device=device)
+    active = torch.zeros(2, dtype=torch.int64, device=device)
+    cands = torch.tensor([[[0.0, 0.0, 0.0, 0.2, 0.2, 0.2]]] * 2, device=device)
+    valid = torch.ones((2, 1), dtype=torch.bool, device=device)
+    bin_tensor = torch.tensor(BIN_SIZE, dtype=torch.float32, device=device)
+    assert torch.allclose(
+        loaded(boxes, count, items, active, cands, valid, bin_tensor),
+        placer.to(device).eval()(boxes, count, items, active, cands, valid, bin_tensor),
+        atol=1e-6,
+    )
+
+    # Validation checks: wrong kind, lookahead, bin_size, missing files.
+    config_path.write_text(json.dumps({**cfg, "kind": "value"}))
+    with pytest.raises(ValueError, match="kind"):
+        load_placer(ckpt_path, lookahead=4, bin_size=BIN_SIZE, device=device)
+
+    config_path.write_text(json.dumps({k: v for k, v in cfg.items() if k != "kind"}))
+    load_placer(ckpt_path, lookahead=4, bin_size=BIN_SIZE, device=device)
+
+    with pytest.raises(ValueError, match="lookahead"):
+        load_placer(ckpt_path, lookahead=3, bin_size=BIN_SIZE, device=device)
+    with pytest.raises(ValueError, match="bin_size"):
+        load_placer(ckpt_path, lookahead=4, bin_size=(1.2, 0.8, 2.0), device=device)
+
+    config_path.unlink()
+    with pytest.raises(FileNotFoundError, match="config"):
+        load_placer(ckpt_path, lookahead=4, bin_size=BIN_SIZE, device=device)
+    with pytest.raises(FileNotFoundError, match="checkpoint"):
+        load_placer(
+            ckpt_dir / "missing.pt", lookahead=4, bin_size=BIN_SIZE, device=device
         )
