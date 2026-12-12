@@ -1,6 +1,7 @@
 """Distill item selection from one proposed placement per feasible item."""
 
 from dataclasses import dataclass, fields
+from functools import cached_property
 from pathlib import Path
 
 import torch
@@ -31,6 +32,11 @@ class SelectorDataset:
     def num_states(self) -> int:
         """The number of states N."""
         return self.count.shape[0]
+
+    @cached_property
+    def decision_indices(self) -> Int64[Tensor, " N_decisions"]:
+        """Rows with a genuine item choice, shared by all distillation epochs."""
+        return (self.feasible.sum(dim=1) >= 2).nonzero().flatten()
 
     def save(self, path: Path) -> None:
         """Write the five tensors as a plain dictionary."""

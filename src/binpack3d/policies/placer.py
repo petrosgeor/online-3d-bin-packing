@@ -332,74 +332,47 @@ def placer_actions(
     network: PlacerNetwork,
     obs: Observation,
     bin_size: Float32[Tensor, " 3"],
-    item_slot: int = 0,
+    item_slot: int | Int64[Tensor, " B"] = 0,
     selection_window: int = 1,
 ) -> Int64[Tensor, " B"]:
-    """Pick each bin's highest-logit legal placement for ``item_slot`` in one pass.
+    """Choose one legal placement per bin for a shared slot or one slot per bin.
 
-    Returns flat candidate indices into ``obs.candidates`` ready for
-    ``env.step``. Runs without gradients; ``network`` must be on the device of
-    ``obs``.
-
-    Raises:
-        ValueError: if ``selection_window < 1``, ``item_slot`` is out of range,
-            ``obs.valid`` does not divide evenly by ``selection_window``, or any
-            bin has no legal candidate for ``item_slot``.
+    Return flat indices into ``obs.candidates`` ready for ``env.step``.
+    The selected slots must lie in the selection window and have legal placements.
     """
-    if selection_window < 1:
-        raise ValueError(f"selection_window must be at least 1, got {selection_window}")
-    if not 0 <= item_slot < selection_window:
-        raise ValueError(
-            f"item_slot must be in 0..{selection_window - 1}, got {item_slot}"
-        )
-    if item_slot >= network.lookahead:
-        raise ValueError(
-            f"item_slot ({item_slot}) must be < network.lookahead ({network.lookahead})"
-        )
-    if obs.valid.shape[1] % selection_window != 0:
-        raise ValueError(
-            f"candidate table width ({obs.valid.shape[1]}) is not divisible by "
-            f"selection_window ({selection_window})"
-        )
-
     B = obs.boxes.shape[0]
     device = obs.boxes.device
+    if not 1 <= selection_window <= network.lookahead:
+        raise ValueError("selection_window must be in 1..lookahead")
+    if obs.valid.shape[1] % selection_window != 0:
+        raise ValueError("candidate table width must be divisible by selection_window")
+
+    if isinstance(item_slot, int):
+        active_item = torch.full((B,), item_slot, dtype=torch.int64, device=device)
+    else:
+        if item_slot.shape != (B,) or item_slot.dtype != torch.int64:
+            raise ValueError("expected one int64 item slot per bin")
+        active_item = item_slot.to(device)
+    if ((active_item < 0) | (active_item >= selection_window)).any():
+        raise ValueError("item_slot must be inside the selection window")
+
+    bins = torch.arange(B, device=device)
     c_per_item = obs.valid.shape[1] // selection_window
-    start = item_slot * c_per_item
-    stop = start + c_per_item
+    slot_valid = obs.valid.reshape(B, selection_window, c_per_item)[bins, active_item]
+    lengths = slot_valid.sum(dim=1)
+    if (lengths == 0).any():
+        raise ValueError("each selected item must have a legal placement")
 
-    slot_valid: Bool[Tensor, "B c_item"] = obs.valid[:, start:stop]
-    slot_cands: Float32[Tensor, "B c_item 6"] = obs.candidates[:, start:stop]
-
-    has_valid: Bool[Tensor, " B"] = slot_valid.any(dim=1)
-    if not has_valid.all():
-        bins = (~has_valid).nonzero().flatten().tolist()
-        raise ValueError(
-            f"bins {bins} have no valid candidate for item_slot {item_slot}"
-        )
-
-    # Pack each bin's legal candidates contiguously up to max_cands.
-    pairs: Int64[Tensor, "N 2"] = slot_valid.nonzero()
-    bin_idx: Int64[Tensor, " N"] = pairs[:, 0]
-    local_idx: Int64[Tensor, " N"] = pairs[:, 1]
-    lengths: Int64[Tensor, " B"] = slot_valid.sum(dim=1)
-    max_cands = int(lengths.max())
-    starts: Int64[Tensor, " B"] = lengths.cumsum(dim=0) - lengths
-
-    pos: Int64[Tensor, " C"] = torch.arange(max_cands, device=device)
-    cand_valid: Bool[Tensor, "B C"] = pos[None, :] < lengths[:, None]
-    flat_pos: Int64[Tensor, "B C"] = (starts[:, None] + pos[None, :]).clamp_max(
-        len(pairs) - 1
-    )
-    cand_flat_idx: Int64[Tensor, "B C"] = start + local_idx[flat_pos]
-    cand_boxes: Float32[Tensor, "B C 6"] = torch.where(
-        cand_valid[:, :, None],
-        slot_cands[bin_idx[flat_pos], local_idx[flat_pos]],
-        0.0,
-    )
-    active_item: Int64[Tensor, " B"] = torch.full(
-        (B,), item_slot, dtype=torch.int64, device=device
-    )
+    # nonzero lists the legal local indices in bin order. Pad each bin's
+    # list to the longest one, then restore its offset in the full table.
+    local_idx = slot_valid.nonzero()[:, 1]
+    starts = lengths.cumsum(dim=0) - lengths
+    pos = torch.arange(int(lengths.max()), device=device)
+    cand_valid = pos[None, :] < lengths[:, None]
+    flat_pos = (starts[:, None] + pos[None, :]).masked_fill(~cand_valid, 0)
+    cand_flat_idx = active_item[:, None] * c_per_item + local_idx[flat_pos]
+    cand_boxes = obs.candidates[bins[:, None], cand_flat_idx]
+    cand_boxes.masked_fill_(~cand_valid[:, :, None], 0.0)
 
     with torch.no_grad():
         logits: Float32[Tensor, "B C"] = network(
@@ -412,7 +385,7 @@ def placer_actions(
             bin_size,
         )
         best: Int64[Tensor, " B"] = logits.argmax(dim=-1)
-    return cand_flat_idx[torch.arange(B, device=device), best]
+    return cand_flat_idx[bins, best]
 
 
 def load_placer(

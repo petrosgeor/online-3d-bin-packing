@@ -1,19 +1,32 @@
 """Teacher supervision must stay attached to the right placement or item."""
 
+import json
+import math
+from pathlib import Path
+
 import pytest
 import torch
+from torch.utils.tensorboard import SummaryWriter
 
 from binpack3d.distillation.loss import distillation_kl_loss
 from binpack3d.distillation.placer_dataset import collect_placer_dataset
 from binpack3d.distillation.placer_training import gather_placer_batch
 from binpack3d.distillation.selector_dataset import (
+    SelectorDataset,
     collect_selector_dataset,
     epsilon_greedy_items,
+)
+from binpack3d.distillation.selector_training import (
+    evaluate_selector_dataset,
+    gather_selector_batch,
+    train_selector,
 )
 from binpack3d.env.candidates import landed_candidates
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.generators import UniformGenerator
+from binpack3d.evaluation import EvaluationSet, evaluation_env
 from binpack3d.policies.placer import PlacerNetwork, placer_actions
+from binpack3d.policies.selector import SelectorNetwork
 from binpack3d.policy_iteration.acting import one_step_scores
 from binpack3d.policy_iteration.value import ValueNetwork
 
@@ -162,3 +175,102 @@ def test_distillation_ignores_padding_and_splits_ties(device: str) -> None:
         )
         assert loss.isfinite() and logits.grad is not None
         torch.testing.assert_close(logits.grad, student - teacher)
+
+
+def test_selector_batch_preserves_state_and_item_targets(device: str) -> None:
+    scores = torch.tensor([[0.3, 0.1], [0.2, 0.4], [-torch.inf, 0.5]])
+    data = SelectorDataset(
+        boxes=torch.arange(54, dtype=torch.float32).reshape(3, 3, 6),
+        count=torch.tensor([0, 3, 1]),
+        items=torch.arange(18, dtype=torch.float32).reshape(3, 2, 3),
+        feasible=scores.isfinite(),
+        scores=scores,
+    )
+    batch = gather_selector_batch(data, torch.tensor([2, 0]), device)
+    assert batch.count.tolist() == [1, 0]
+    torch.testing.assert_close(batch.boxes.cpu(), data.boxes[[2, 0], :1])
+    torch.testing.assert_close(batch.items.cpu(), data.items[[2, 0]])
+    torch.testing.assert_close(batch.scores.cpu(), scores[[2, 0]])
+    assert torch.equal(batch.feasible, batch.scores.isfinite())
+
+
+def test_selector_metrics_count_only_genuine_choices(device: str) -> None:
+    # A uniform selector takes the first feasible slot. It loses 0.3 once,
+    # ties once and wins once. The forced decision must not dilute the loss.
+    scores = torch.tensor([[0.1, 0.4], [0.2, -torch.inf], [0.3, 0.3000005], [0.4, 0.2]])
+    data = SelectorDataset(
+        boxes=torch.zeros(4, 2, 6),
+        count=torch.zeros(4, dtype=torch.long),
+        items=torch.full((4, 2, 3), 0.2),
+        feasible=scores.isfinite(),
+        scores=scores,
+    )
+    selector = SelectorNetwork(2, 2, width=16, feedforward_width=32).to(device)
+    torch.nn.init.zeros_(selector.logit_head.weight)
+    metrics = evaluate_selector_dataset(
+        selector, data, torch.ones(3), 2, temperature=0.0
+    )
+    assert metrics.top1 == pytest.approx(2 / 3)
+    assert metrics.regret == pytest.approx((0.3 + 5e-7) / 3)
+    assert metrics.kl == pytest.approx(2 * math.log(2) / 3)
+
+
+def test_selector_training_keeps_placer_and_evaluation_sequences_fixed(
+    device: str, tmp_path: Path
+) -> None:
+    # Only one item fits per episode. Its volume gives an independent fill
+    # reference, even though the policy has two items to choose between.
+    cases = EvaluationSet(
+        (1.0, 1.0, 1.0),
+        3,
+        UniformGenerator(0.6, 0.85),
+        seed=17,
+        num_bins=2,
+        episodes_per_bin=2,
+    )
+    torch.manual_seed(7)
+    selector = SelectorNetwork(3, 2, width=16, feedforward_width=32).to(device)
+    placer = PlacerNetwork(3, width=16, feedforward_width=32).to(device)
+    original = {key: value.clone() for key, value in placer.state_dict().items()}
+
+    def expected_fill() -> list[float]:
+        env = evaluation_env(cases, lookahead=3, selection_window=2, device=device)
+        fills = []
+        for _ in range(cases.episodes_per_bin):
+            obs = env.reset()
+            feasible = torch.ones(2, 2, dtype=torch.bool, device=device)
+            slot = selector(
+                obs.boxes, obs.count, obs.items, feasible, env.bin_size
+            ).argmax(1)
+            fills.extend(
+                obs.items[torch.arange(2, device=device), slot].prod(1).tolist()
+            )
+        return fills
+
+    initial = expected_fill()
+    data = SelectorDataset(
+        boxes=torch.zeros(2, 3, 6),
+        count=torch.zeros(2, dtype=torch.long),
+        items=torch.rand(2, 3, 3, generator=torch.Generator().manual_seed(4)),
+        feasible=torch.ones(2, 2, dtype=torch.bool),
+        scores=torch.tensor([[0.1, 0.2], [0.2, 0.1]]),
+    )
+    with SummaryWriter(str(tmp_path)) as writer:
+        train_selector(
+            selector,
+            placer,
+            torch.optim.AdamW(selector.parameters()),
+            data,
+            data,
+            cases,
+            epochs=1,
+            batch_size=2,
+            temperature=0.1,
+            generator=torch.Generator().manual_seed(0),
+            writer=writer,
+            checkpoint_dir=tmp_path,
+        )
+    torch.testing.assert_close(placer.state_dict(), original, rtol=0, atol=0)
+    results = json.loads((tmp_path / "evaluation.json").read_text())
+    assert results["0"]["fills"] == pytest.approx(initial)
+    assert results["1"]["fills"] == pytest.approx(expected_fill())
