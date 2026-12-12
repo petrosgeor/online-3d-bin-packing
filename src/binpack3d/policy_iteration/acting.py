@@ -1,4 +1,4 @@
-"""Choosing actions: score every valid candidate, then pick the best."""
+"""Greedy acting over all placements or one proposed placement per item."""
 
 import torch
 from jaxtyping import Bool, Float32, Int64
@@ -208,6 +208,83 @@ def placer_item_candidates(
         return item_bin, item_slot, torch.cat(picked_chunks)
 
 
+@torch.no_grad()
+def one_step_item_scores(
+    network: ValueNetwork,
+    placer: PlacerNetwork,
+    obs: Observation,
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    chunk_size: int,
+) -> tuple[Float32[Tensor, "B m"], Int64[Tensor, "B m"]]:
+    """Score each item at the placement proposed by the placer.
+
+    Return (item_scores, item_candidates). For feasible slot i in bin b,
+    item_candidates[b, i] is the flat action index for env.step and
+    item_scores[b, i] is r + V(x) for that exact placement.
+    Infeasible slots have score -inf and candidate index -1.
+    """
+    B = obs.boxes.shape[0]
+    m = selection_window
+    device = obs.valid.device
+
+    # 1. Propose one placement per feasible (bin, item) pair.
+    item_bin: Int64[Tensor, " M"]
+    item_slot: Int64[Tensor, " M"]
+    proposed: Int64[Tensor, " M"]
+    item_bin, item_slot, proposed = placer_item_candidates(
+        placer, obs, m, bin_size, chunk_size
+    )
+
+    # 2. Evaluate only those placements.
+    scores: Float32[Tensor, " M"] = _score_pairs(
+        network, obs, item_bin, proposed, m, bin_size, chunk_size
+    )
+
+    # 3. Restore the window layout, keeping each score with its proposal.
+    item_scores: Float32[Tensor, "B m"] = torch.full(
+        (B, m), -torch.inf, dtype=torch.float32, device=device
+    )
+    item_candidates: Int64[Tensor, "B m"] = torch.full(
+        (B, m), -1, dtype=torch.int64, device=device
+    )
+    item_scores[item_bin, item_slot] = scores
+    item_candidates[item_bin, item_slot] = proposed
+    return item_scores, item_candidates
+
+
+def _refine_placements(
+    network: ValueNetwork,
+    obs: Observation,
+    chosen_item: Int64[Tensor, " B"],
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    chunk_size: int,
+) -> Int64[Tensor, " B"]:
+    """Return the best flat action after scoring all placements of each chosen item."""
+    B, C = obs.valid.shape
+    c_item = C // selection_window
+    device = obs.valid.device
+
+    # Each item's placements occupy a contiguous block in the candidate table.
+    slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(
+        B, selection_window, c_item
+    )
+    chosen_valid = slot_valid[torch.arange(B, device=device), chosen_item]
+    bin_index, local_index = chosen_valid.nonzero(as_tuple=True)
+    offset: Int64[Tensor, " B"] = chosen_item * c_item
+    candidate_index: Int64[Tensor, " N"] = offset[bin_index] + local_index
+
+    scores: Float32[Tensor, "B c_item"] = torch.full(
+        (B, c_item), -torch.inf, dtype=torch.float32, device=device
+    )
+    scores[bin_index, local_index] = _score_pairs(
+        network, obs, bin_index, candidate_index, selection_window, bin_size, chunk_size
+    )
+    return offset + scores.argmax(dim=1)
+
+
+@torch.no_grad()
 def sequential_actions(
     network: ValueNetwork,
     placer: PlacerNetwork,
@@ -216,69 +293,25 @@ def sequential_actions(
     bin_size: Float32[Tensor, " 3"],
     chunk_size: int,
 ) -> Int64[Tensor, " B"]:
-    """Choose actions in two sequential stages: item selection, then placement.
+    """Select an item using the placer's proposals, then refine its placement.
 
-    1. **Stage 1 (box selection):** for each feasible window item ``u1`` of each
-       bin, query ``placer`` once to pick a candidate placement, then score that
-       single placement with ``r + V(x)`` via ``network`` to pick ``chosen_item``.
-    2. **Stage 2 (placement refinement):** score every legal candidate of
-       ``chosen_item`` with ``r + V(x)`` via ``network`` and return the flat
-       candidate index of the highest-scoring placement.
-
-    Runs without gradients. Both ``network`` and ``placer`` must be on the
-    device of ``obs``.
-
-    Raises:
-        ValueError: if ``chunk_size < 1``, ``selection_window`` is not in
-            ``1..k``, ``placer.lookahead`` does not match ``k``, the candidate
-            table width does not match ``candidate_count(selection_window,
-            max_items)``, or any bin has no valid candidate.
+    Return one flat candidate index per bin. Raise ValueError if any bin
+    has no feasible item.
     """
-    with torch.no_grad():
-        # Stage 1: propose one placement per feasible (bin, item_slot) pair
-        # using placer, then score those M afterstates with network.
-        item_bin, item_slot, stage1_cand = placer_item_candidates(
-            placer, obs, selection_window, bin_size, chunk_size
-        )
-        has_valid: Bool[Tensor, " B"] = obs.valid.any(dim=1)
-        if not has_valid.all():
-            bins = (~has_valid).nonzero().flatten().tolist()
-            raise ValueError(f"bins {bins} have no valid candidate")
+    # Stage 1. Compare one proposed placement per item.
+    item_scores, _ = one_step_item_scores(
+        network, placer, obs, selection_window, bin_size, chunk_size
+    )
+    has_valid: Bool[Tensor, " B"] = item_scores.isfinite().any(dim=1)
+    if not has_valid.all():
+        bins = (~has_valid).nonzero().flatten().tolist()
+        raise ValueError(f"bins {bins} have no valid candidate")
+    chosen_item: Int64[Tensor, " B"] = item_scores.argmax(dim=1)
 
-        B = obs.boxes.shape[0]
-        m = selection_window
-        c_item = obs.valid.shape[1] // m
-        device = obs.valid.device
-        slot_valid: Bool[Tensor, "B m c_item"] = obs.valid.reshape(B, m, c_item)
-
-        stage1_scores: Float32[Tensor, " M"] = _score_pairs(
-            network, obs, item_bin, stage1_cand, m, bin_size, chunk_size
-        )
-        item_scores: Float32[Tensor, "B m"] = torch.full(
-            (B, m), fill_value=-torch.inf, dtype=torch.float32, device=device
-        )
-        item_scores[item_bin, item_slot] = stage1_scores
-        chosen_item: Int64[Tensor, " B"] = item_scores.argmax(dim=1)
-
-        # Stage 2: score all legal placements of chosen_item with network.
-        every_bin: Int64[Tensor, " B"] = torch.arange(B, device=device)
-        chosen_valid: Bool[Tensor, "B c_item"] = slot_valid[every_bin, chosen_item]
-        stage2_pairs: Int64[Tensor, "N2 2"] = chosen_valid.nonzero()
-        stage2_bin: Int64[Tensor, " N2"] = stage2_pairs[:, 0]
-        stage2_local: Int64[Tensor, " N2"] = stage2_pairs[:, 1]
-        stage2_cand: Int64[Tensor, " N2"] = (
-            chosen_item[stage2_bin] * c_item + stage2_local
-        )
-        stage2_pair_scores: Float32[Tensor, " N2"] = _score_pairs(
-            network, obs, stage2_bin, stage2_cand, m, bin_size, chunk_size
-        )
-
-        stage2_scores: Float32[Tensor, "B c_item"] = torch.full(
-            (B, c_item), fill_value=-torch.inf, dtype=torch.float32, device=device
-        )
-        stage2_scores[stage2_bin, stage2_local] = stage2_pair_scores
-        best_local: Int64[Tensor, " B"] = stage2_scores.argmax(dim=1)
-        return chosen_item * c_item + best_local
+    # Stage 2. Optimize placement with the item fixed.
+    return _refine_placements(
+        network, obs, chosen_item, selection_window, bin_size, chunk_size
+    )
 
 
 def greedy_actions(scores: Float32[Tensor, "B C"]) -> Int64[Tensor, " B"]:
