@@ -1,6 +1,6 @@
-"""Train a 3D placer network offline by KL distillation from a PolicyDataset.
+"""Train a 3D placer network offline by KL distillation from a PlacerDataset.
 
-Run with ``uv run python scripts/binpack3d/train_placer.py --run-name <name>``.
+Run with ``uv run python scripts/binpack3d/training/train_placer.py --run-name <name>``.
 Reads problem settings and evaluation metadata from ``<data-dir>/config.json``,
 loads ``train.pt`` and ``val.pt``, and writes ``config.json``, TensorBoard logs
 and checkpoints to ``runs/binpack3d/<run-name>/``.
@@ -17,7 +17,7 @@ import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.tensorboard import SummaryWriter
 
-from binpack3d.distillation.dataset import PolicyDataset
+from binpack3d.distillation.placer_dataset import PlacerDataset
 from binpack3d.distillation.placer_training import train_placer
 from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.generators import UniformGenerator
@@ -162,8 +162,8 @@ def main(
     }
     (run_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    train_data = PolicyDataset.load(data_dir / "train.pt")
-    val_data = PolicyDataset.load(data_dir / "val.pt")
+    train_data = PlacerDataset.load(data_dir / "train.pt")
+    val_data = PlacerDataset.load(data_dir / "val.pt")
     print(
         f"loaded {data_dir}: train={train_data.num_states} states, "
         f"val={val_data.num_states} states (device={device})",

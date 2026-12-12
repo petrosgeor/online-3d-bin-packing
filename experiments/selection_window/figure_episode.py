@@ -1,6 +1,6 @@
 """Draw how the learned policy fills one 3D bin, next to the random policy.
 
-Run with ``uv run python scripts/binpack3d/figure_episode.py``. Both policies play
+Run with ``uv run python experiments/selection_window/figure_episode.py``. Both policies play
 sequence 0 of the evaluation set of ``runs/binpack3d/m-ablation-k6/m2``. The
 figure shows the learned bin after 25%, 50%, 75% and 100% of its placements, and
 the final random bin. Boxes are coloured by placement order (dark: early). It

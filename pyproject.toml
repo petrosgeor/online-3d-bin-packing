@@ -46,7 +46,7 @@ dev = [
 ignore = ["F722"]
 
 [tool.pyright]
-include = ["src", "tests", "scripts"]
+include = ["src", "tests", "scripts", "experiments"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 # The project's uv environment, for editors and a pyright run outside uv.

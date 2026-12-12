@@ -1,0 +1,94 @@
+"""Physical packing rules and the transition used for scoring placements."""
+
+import torch
+
+from binpack3d.env.afterstates import candidate_afterstates
+from binpack3d.env.candidates import landing_heights
+from binpack3d.env.environment import BinPackingEnv
+from binpack3d.env.generators import UniformGenerator
+from binpack3d.policies.random import random_actions
+
+
+def test_packed_boxes_stay_inside_and_do_not_overlap(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=4,
+        bin_size=(1.2, 0.8, 1.0),
+        max_items=16,
+        lookahead=3,
+        selection_window=2,
+        generator=UniformGenerator(0.2, 0.4),
+        device=device,
+    )
+    rng = torch.Generator().manual_seed(0)
+    obs = env.reset()
+    total_reward = torch.zeros(4, device=device)
+    while not env.done.all():
+        active = (~env.done).nonzero().flatten()
+        obs, reward, _ = env.step(random_actions(obs.subset(active), rng), active)
+        total_reward += reward
+
+    margin = env.tolerance / 2
+    for b in range(env.batch_size):
+        boxes = obs.boxes[b, : int(obs.count[b])]
+        lo, hi = boxes[:, :3], boxes[:, 3:]
+        assert (lo >= -margin).all() and (hi <= env.bin_size + margin).all()
+        assert (hi > lo).all()
+        fill = (hi - lo).prod(dim=1).sum() / env.bin_size.prod()
+        torch.testing.assert_close(fill, total_reward[b])
+        torch.testing.assert_close(fill, env.fill_ratio[b])
+
+        # Each pair must be separated along at least one axis.
+        i, j = torch.triu_indices(len(boxes), len(boxes), offset=1, device=device)
+        overlap = torch.minimum(hi[i], hi[j]) - torch.maximum(lo[i], lo[j])
+        assert (overlap <= margin).any(dim=1).all()
+
+        # At placement time the highest earlier box under the footprint sets z.
+        xy = torch.minimum(hi[:, None, :2], hi[None, :, :2]) - torch.maximum(
+            lo[:, None, :2], lo[None, :, :2]
+        )
+        under = (xy > margin).all(dim=-1).tril(diagonal=-1)
+        support = torch.where(under, hi[:, 2], 0.0).amax(dim=1)
+        torch.testing.assert_close(lo[:, 2], support)
+
+
+def test_landing_ignores_padding_and_edge_contact(device: str) -> None:
+    # The second bin has only the base. Its upper box is stale storage.
+    boxes = torch.tensor(
+        [[0, 0, 0, 0.4, 0.4, 0.3], [0, 0, 0.3, 0.2, 0.2, 0.7]], device=device
+    ).repeat(2, 1, 1)
+    count = torch.tensor([2, 1], device=device)
+    low = torch.tensor([[0.1, 0.1], [0.2, 0.1], [0.4, 0.1]], device=device).repeat(
+        2, 1, 1
+    )
+    heights = landing_heights(low, low + 0.2, boxes, count, tolerance=1e-4)
+    expected = torch.tensor([[0.7, 0.3, 0.0], [0.3, 0.3, 0.0]], device=device)
+    torch.testing.assert_close(heights, expected)
+
+
+def test_afterstates_match_env_step(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=2,
+        bin_size=(1.2, 0.8, 1.0),
+        max_items=8,
+        lookahead=3,
+        selection_window=2,
+        generator=UniformGenerator(0.2, 0.4),
+        device=device,
+    )
+    obs = env.reset()
+    # Place the head item in bin 0 and skip it in bin 1.
+    bins = torch.arange(2, device=device)
+    slots = obs.valid.reshape(2, 2, -1)
+    actions = bins * slots.size(-1) + slots[bins, bins].long().argmax(dim=1)
+    boxes, count, items, rewards = candidate_afterstates(
+        obs, bins, actions, 2, env.bin_size
+    )
+    assert torch.equal(items[0, :2], obs.items[0, [1, 2]])
+    assert torch.equal(items[1, :2], obs.items[1, [0, 2]])
+    assert (items[:, -1] == 0).all()
+
+    new_obs, actual_rewards, _ = env.step(actions)
+    assert torch.equal(boxes, new_obs.boxes)
+    assert torch.equal(count, new_obs.count)
+    assert torch.equal(items[:, :-1], new_obs.items[:, :-1])
+    torch.testing.assert_close(rewards, actual_rewards)

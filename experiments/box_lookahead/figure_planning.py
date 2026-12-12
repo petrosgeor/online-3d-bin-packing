@@ -1,6 +1,6 @@
 """Plot planning learning curves and fill-vs-time trade-offs on the 2 m pallet.
 
-Run with ``uv run python scripts/binpack3d/figure_planning.py``. Reads:
+Run with ``uv run python experiments/box_lookahead/figure_planning.py``. Reads:
 
 - ``runs/binpack3d/pallet-2m-k10/{m1,m10}`` TensorBoard ``eval/fill`` scalars
 - ``runs/binpack3d/placer/pallet-2m-k10-m1/train.log`` final online fill

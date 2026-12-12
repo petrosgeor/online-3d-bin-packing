@@ -3,14 +3,14 @@
 # selection window m = 1, 2, 3, 400 rounds each.
 #
 # Run it inside tmux so it outlives the terminal:
-#   tmux new-session -d -s binpack3d-m-ablation -n train scripts/binpack3d/experiments/run_m_ablation.sh
+#   tmux new-session -d -s binpack3d-m-ablation -n train experiments/selection_window/run.sh
 #
 # Run m writes runs/binpack3d/m-ablation-k6/m<m>/. Its output goes to
 # m<m>.log next to the run while it trains, and then moves into the run as
 # train.log. A run whose folder exists is skipped. A run that fails does not
 # stop the queue; every run's exit code is printed at the end.
 set -uo pipefail
-cd "$(dirname "$0")/../../.." || exit 1
+cd "$(dirname "$0")/../.." || exit 1
 
 LOOKAHEAD=6
 ROUNDS=400
@@ -29,11 +29,11 @@ for m in "${SELECTION_WINDOWS[@]}"; do
     continue
   fi
   echo "=== Starting ${name} ($(date)) ==="
-  uv run python scripts/binpack3d/train.py \
+  uv run python scripts/binpack3d/training/train_value.py \
     --run-name "${name}" --lookahead "${LOOKAHEAD}" --selection-window "${m}" \
     --rounds "${ROUNDS}" 2>&1 | tee "${log}"
   exit_code[${m}]=${PIPESTATUS[0]}
-  # The run folder exists only if train.py got as far as making it;
+  # The run folder exists only if train_value.py got as far as making it;
   # otherwise the log stays next to it.
   if [ -d "runs/binpack3d/${name}" ]; then
     mv "${log}" "runs/binpack3d/${name}/train.log"

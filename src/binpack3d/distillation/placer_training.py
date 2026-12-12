@@ -1,4 +1,4 @@
-"""Offline distillation training and single-pass acting for ``PlacerNetwork``."""
+"""Offline distillation of ``PlacerNetwork``."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,14 +9,12 @@ from torch import Tensor
 from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 
-from binpack3d.distillation.dataset import PolicyDataset
+from binpack3d.distillation.loss import TIE_TOLERANCE, distillation_kl_loss
+from binpack3d.distillation.placer_dataset import PlacerDataset
 from binpack3d.env.candidates import snap_to_lattice
 from binpack3d.env.environment import Observation
 from binpack3d.evaluation import EvaluationSet, evaluate
-from binpack3d.policies.placer import PlacerNetwork
-
-TIE_TOLERANCE = 1e-6
-"""Two teacher Q_1 scores within this gap count as tied."""
+from binpack3d.policies.placer import PlacerNetwork, placer_actions
 
 
 @dataclass(frozen=True)
@@ -41,7 +39,7 @@ class PlacerBatch:
 
 @dataclass(frozen=True)
 class PlacerMetrics:
-    """Offline distillation metrics of a placer network on a ``PolicyDataset``."""
+    """Offline distillation metrics of a placer network on a ``PlacerDataset``."""
 
     kl: float
     """Mean KL divergence between the soft teacher target and the placer."""
@@ -54,11 +52,11 @@ class PlacerMetrics:
 
 
 def gather_placer_batch(
-    dataset: PolicyDataset,
+    dataset: PlacerDataset,
     indices: Int64[Tensor, " B"],
     device: torch.device | str,
 ) -> PlacerBatch:
-    """Gather ``B`` states from a CSR-packed ``PolicyDataset`` into a compact batch.
+    """Gather ``B`` states from a CSR-packed ``PlacerDataset`` into a compact batch.
 
     Slices ``boxes`` on the dataset's storage device to the batch's largest
     ``count`` before moving to ``device``, and pads candidates only to the
@@ -77,7 +75,7 @@ def gather_placer_batch(
     starts: Int64[Tensor, " B"] = dataset.offsets[idx]
     lengths: Int64[Tensor, " B"] = dataset.offsets[idx + 1] - starts
     if (lengths < 1).any():
-        raise ValueError("every state in PolicyDataset must have at least 1 candidate")
+        raise ValueError("every state in PlacerDataset must have at least 1 candidate")
 
     max_cands = int(lengths.max())
     pos: Int64[Tensor, " C"] = torch.arange(max_cands, device=storage)
@@ -93,7 +91,7 @@ def gather_placer_batch(
     cand_items: Int64[Tensor, "B C"] = dataset.valid_item_index[flat_idx]
     if not ((~valid) | (cand_items == active_item[:, None])).all():
         raise ValueError(
-            "each state in PolicyDataset must hold candidates for a single item "
+            "each state in PlacerDataset must hold candidates for a single item "
             "slot (m = 1); split multi-item states by valid_item_index first"
         )
 
@@ -119,142 +117,10 @@ def gather_placer_batch(
     )
 
 
-def placer_kl_loss(
-    logits: Float32[Tensor, "B C"],
-    scores: Float32[Tensor, "B C"],
-    valid: Bool[Tensor, "B C"],
-    temperature: float,
-) -> Float32[Tensor, ""]:
-    """Mean KL divergence ``KL(p_beta || pi_phi)`` over valid candidates.
-
-    When ``temperature > 0``, ``p_beta = softmax(scores / temperature)`` over
-    valid candidates. When ``temperature == 0``, ``p_0`` splits probability
-    mass uniformly across all candidates tied for the maximum ``scores`` entry
-    (tie-safe hard cross-entropy).
-
-    Raises:
-        ValueError: if ``temperature < 0`` or a state has no valid candidate.
-    """
-    if temperature < 0.0:
-        raise ValueError(f"temperature must be non-negative, got {temperature}")
-    if not valid.any(dim=-1).all():
-        raise ValueError("every state must have at least one valid candidate")
-
-    masked_logits: Float32[Tensor, "B C"] = logits.masked_fill(~valid, -torch.inf)
-    masked_scores: Float32[Tensor, "B C"] = scores.masked_fill(~valid, -torch.inf)
-
-    if temperature > 0.0:
-        scaled: Float32[Tensor, "B C"] = masked_scores / temperature
-        target: Float32[Tensor, "B C"] = torch.softmax(scaled, dim=-1)
-        log_target: Float32[Tensor, "B C"] = torch.log_softmax(scaled, dim=-1)
-    else:
-        best: Float32[Tensor, "B 1"] = masked_scores.max(dim=-1, keepdim=True).values
-        is_best: Bool[Tensor, "B C"] = valid & (masked_scores >= best - TIE_TOLERANCE)
-        target = is_best.float() / is_best.sum(dim=-1, keepdim=True).float()
-        log_target = torch.where(
-            is_best, torch.log(target.clamp_min(1e-30)), torch.zeros_like(target)
-        )
-
-    log_probs: Float32[Tensor, "B C"] = torch.log_softmax(masked_logits, dim=-1)
-    # Use torch.where so padded entries (target == 0, log_probs == -inf) never
-    # evaluate 0 * (-inf) = NaN.
-    terms: Float32[Tensor, "B C"] = torch.where(
-        target > 0, target * (log_target - log_probs), torch.zeros_like(log_probs)
-    )
-    return terms.sum(dim=-1).mean()
-
-
-def placer_actions(
-    network: PlacerNetwork,
-    obs: Observation,
-    bin_size: Float32[Tensor, " 3"],
-    item_slot: int = 0,
-    selection_window: int = 1,
-) -> Int64[Tensor, " B"]:
-    """Pick each bin's highest-logit legal placement for ``item_slot`` in one pass.
-
-    Returns flat candidate indices into ``obs.candidates`` ready for
-    ``env.step``. Runs without gradients; ``network`` must be on the device of
-    ``obs``.
-
-    Raises:
-        ValueError: if ``selection_window < 1``, ``item_slot`` is out of range,
-            ``obs.valid`` does not divide evenly by ``selection_window``, or any
-            bin has no legal candidate for ``item_slot``.
-    """
-    if selection_window < 1:
-        raise ValueError(f"selection_window must be at least 1, got {selection_window}")
-    if not 0 <= item_slot < selection_window:
-        raise ValueError(
-            f"item_slot must be in 0..{selection_window - 1}, got {item_slot}"
-        )
-    if item_slot >= network.lookahead:
-        raise ValueError(
-            f"item_slot ({item_slot}) must be < network.lookahead ({network.lookahead})"
-        )
-    if obs.valid.shape[1] % selection_window != 0:
-        raise ValueError(
-            f"candidate table width ({obs.valid.shape[1]}) is not divisible by "
-            f"selection_window ({selection_window})"
-        )
-
-    B = obs.boxes.shape[0]
-    device = obs.boxes.device
-    c_per_item = obs.valid.shape[1] // selection_window
-    start = item_slot * c_per_item
-    stop = start + c_per_item
-
-    slot_valid: Bool[Tensor, "B c_item"] = obs.valid[:, start:stop]
-    slot_cands: Float32[Tensor, "B c_item 6"] = obs.candidates[:, start:stop]
-
-    has_valid: Bool[Tensor, " B"] = slot_valid.any(dim=1)
-    if not has_valid.all():
-        bins = (~has_valid).nonzero().flatten().tolist()
-        raise ValueError(
-            f"bins {bins} have no valid candidate for item_slot {item_slot}"
-        )
-
-    # Pack each bin's legal candidates contiguously up to max_cands.
-    pairs: Int64[Tensor, "N 2"] = slot_valid.nonzero()
-    bin_idx: Int64[Tensor, " N"] = pairs[:, 0]
-    local_idx: Int64[Tensor, " N"] = pairs[:, 1]
-    lengths: Int64[Tensor, " B"] = slot_valid.sum(dim=1)
-    max_cands = int(lengths.max())
-    starts: Int64[Tensor, " B"] = lengths.cumsum(dim=0) - lengths
-
-    pos: Int64[Tensor, " C"] = torch.arange(max_cands, device=device)
-    cand_valid: Bool[Tensor, "B C"] = pos[None, :] < lengths[:, None]
-    flat_pos: Int64[Tensor, "B C"] = (starts[:, None] + pos[None, :]).clamp_max(
-        len(pairs) - 1
-    )
-    cand_flat_idx: Int64[Tensor, "B C"] = start + local_idx[flat_pos]
-    cand_boxes: Float32[Tensor, "B C 6"] = torch.where(
-        cand_valid[:, :, None],
-        slot_cands[bin_idx[flat_pos], local_idx[flat_pos]],
-        0.0,
-    )
-    active_item: Int64[Tensor, " B"] = torch.full(
-        (B,), item_slot, dtype=torch.int64, device=device
-    )
-
-    with torch.no_grad():
-        logits: Float32[Tensor, "B C"] = network(
-            obs.boxes,
-            obs.count,
-            obs.items,
-            active_item,
-            cand_boxes,
-            cand_valid,
-            bin_size,
-        )
-        best: Int64[Tensor, " B"] = logits.argmax(dim=-1)
-    return cand_flat_idx[torch.arange(B, device=device), best]
-
-
 def fit_placer_epoch(
     network: PlacerNetwork,
     optimizer: torch.optim.Optimizer,
-    dataset: PolicyDataset,
+    dataset: PlacerDataset,
     bin_size: Float32[Tensor, " 3"],
     batch_size: int,
     temperature: float,
@@ -288,7 +154,7 @@ def fit_placer_epoch(
             batch.valid,
             bin_size_dev,
         )
-        loss: Float32[Tensor, ""] = placer_kl_loss(
+        loss: Float32[Tensor, ""] = distillation_kl_loss(
             logits, batch.scores, batch.valid, temperature
         )
         loss.backward()
@@ -301,7 +167,7 @@ def fit_placer_epoch(
 
 def evaluate_placer_dataset(
     network: PlacerNetwork,
-    dataset: PolicyDataset,
+    dataset: PlacerDataset,
     bin_size: Float32[Tensor, " 3"],
     batch_size: int,
     temperature: float,
@@ -336,7 +202,7 @@ def evaluate_placer_dataset(
                 batch.valid,
                 bin_size_dev,
             )
-            kl = placer_kl_loss(logits, batch.scores, batch.valid, temperature)
+            kl = distillation_kl_loss(logits, batch.scores, batch.valid, temperature)
 
             best_score: Float32[Tensor, " B"] = batch.scores.max(dim=-1).values
             chosen: Int64[Tensor, " B"] = logits.argmax(dim=-1)
@@ -372,8 +238,8 @@ def evaluate_placer_dataset(
 def train_placer(
     network: PlacerNetwork,
     optimizer: torch.optim.Optimizer,
-    train_data: PolicyDataset,
-    val_data: PolicyDataset,
+    train_data: PlacerDataset,
+    val_data: PlacerDataset,
     bin_size: Float32[Tensor, " 3"],
     epochs: int,
     batch_size: int,

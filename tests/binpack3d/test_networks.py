@@ -1,9 +1,11 @@
-"""Permutation symmetries of the item selector."""
+"""Which permutations of the packing state should each network respect?"""
 
 import pytest
 import torch
 
+from binpack3d.policies.placer import PlacerNetwork
 from binpack3d.policies.selector import SelectorNetwork
+from binpack3d.policy_iteration.value import ValueNetwork
 
 
 def _state(
@@ -23,6 +25,20 @@ def _state(
         device=device,
     )
     return boxes, count, items, size
+
+
+def test_value_depends_on_item_order_only_when_waiting_times_differ(
+    device: str,
+) -> None:
+    boxes, count, items, size = _state(device)
+    items[:, -1] = 0  # Afterstate, before arrival.
+    swapped = items[:, [1, 0, 2, 3]]
+    torch.manual_seed(0)
+    for m in (1, 2):
+        value = ValueNetwork(4, m, width=16, feedforward_width=32).to(device)
+        original = value(boxes, count, items, size)
+        reordered = value(boxes, count, swapped, size)
+        assert torch.allclose(original, reordered, atol=1e-5) == (m == 2)
 
 
 @pytest.mark.parametrize("m", [2, 4])
@@ -60,3 +76,30 @@ def test_packed_box_order_and_padding_do_not_affect_scores(device: str) -> None:
         selector(boxes, count, items, feasible, size),
         selector(changed, count, items, feasible, size),
     )
+    items[:, -1] = 0
+    value = ValueNetwork(4, 2, width=16, feedforward_width=32).to(device)
+    torch.testing.assert_close(
+        value(boxes, count, items, size), value(changed, count, items, size)
+    )
+
+
+def test_placer_tracks_active_item_and_scores_candidates_independently(
+    device: str,
+) -> None:
+    boxes, count, items, size = _state(device)
+    torch.manual_seed(0)
+    placer = PlacerNetwork(4, width=16, feedforward_width=32).to(device)
+    # Two placements of the first item, one above the first box and one on the floor.
+    low = torch.tensor([[0, 0, 0.4], [0.8, 0, 0]], device=device).expand(2, -1, -1)
+    candidates = torch.cat([low, low + items[:, :1]], dim=-1)
+    active = torch.zeros(2, dtype=torch.long, device=device)
+    valid = torch.ones(2, 2, dtype=torch.bool, device=device)
+    scores = placer(boxes, count, items, active, candidates, valid, size)
+    swapped = placer(boxes, count, items.flip(1), active + 3, candidates, valid, size)
+    torch.testing.assert_close(scores, swapped)
+    other_item = placer(boxes, count, items, active + 1, candidates, valid, size)
+    assert not torch.allclose(scores, other_item)
+
+    # Removing a competing placement cannot change the remaining logit.
+    single = placer(boxes, count, items, active, candidates[:, :1], valid[:, :1], size)
+    torch.testing.assert_close(single, scores[:, :1])

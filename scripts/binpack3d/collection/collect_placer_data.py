@@ -1,6 +1,6 @@
-"""Collect policy-distillation data with a trained 3D value network.
+"""Collect placement scores for distillation with a trained 3D value network.
 
-Run with ``uv run python scripts/binpack3d/collect_policy_data.py --out-name <name>``.
+Run with ``uv run python scripts/binpack3d/collection/collect_placer_data.py --out-name <name>``.
 Reads the model and problem settings from ``<run-dir>/config.json``. Plays
 ``--bins`` bins epsilon-greedily and records, at every visited state, every
 legal candidate and its one-step score ``r + V(x)``. The train and validation
@@ -19,9 +19,9 @@ from typing import Any
 
 import torch
 
-from binpack3d.distillation.dataset import (
-    PolicyDataset,
-    collect_policy_dataset,
+from binpack3d.distillation.placer_dataset import (
+    PlacerDataset,
+    collect_placer_dataset,
 )
 from binpack3d.env.environment import BinPackingEnv
 from binpack3d.env.generators import UniformGenerator
@@ -105,7 +105,7 @@ def main(
     )
     network.eval()
 
-    def collect(seed: int, steps_per_bin: int) -> tuple[PolicyDataset, dict[str, Any]]:
+    def collect(seed: int, steps_per_bin: int) -> tuple[PlacerDataset, dict[str, Any]]:
         """Collect one split from item seed ``seed`` and summarize it."""
         env = BinPackingEnv(
             batch_size=bins,
@@ -121,7 +121,7 @@ def main(
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
-        dataset, stats = collect_policy_dataset(
+        dataset, stats = collect_placer_dataset(
             network,
             env,
             steps_per_bin,

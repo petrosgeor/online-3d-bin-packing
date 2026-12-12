@@ -1,4 +1,4 @@
-"""Data for distilling the greedy policy into a policy network.
+"""Placement scores for distilling the greedy policy into the placer.
 
 At every visited state ``s``, the collector records every legal candidate
 ``a`` and its one-step score
@@ -25,7 +25,7 @@ from binpack3d.policy_iteration.value import ValueNetwork
 
 
 @dataclass(frozen=True)
-class PolicyDataset:
+class PlacerDataset:
     """``N`` states and the legal candidates of each, packed one after another.
 
     The candidates of state ``i`` are rows ``offsets[i] .. offsets[i + 1] - 1``
@@ -60,7 +60,7 @@ class PolicyDataset:
         )
 
     @classmethod
-    def load(cls, path: Path) -> "PolicyDataset":
+    def load(cls, path: Path) -> "PlacerDataset":
         """Read a dataset that ``save`` wrote, onto the CPU."""
         tensors = torch.load(path, map_location="cpu", weights_only=True)
         return cls(**tensors)
@@ -106,7 +106,7 @@ def epsilon_greedy_actions(
     return torch.where(explore.to(scores.device), random_choice, greedy)
 
 
-def collect_policy_dataset(
+def collect_placer_dataset(
     network: ValueNetwork,
     env: BinPackingEnv,
     steps_per_bin: int,
@@ -114,7 +114,7 @@ def collect_policy_dataset(
     score_chunk: int,
     rng: torch.Generator,
     storage_device: torch.device | str = "cpu",
-) -> tuple[PolicyDataset, CollectionStats]:
+) -> tuple[PlacerDataset, CollectionStats]:
     """Play ``steps_per_bin`` epsilon-greedy steps in every bin and record each state.
 
     The environment is reset first, and a bin whose episode ends restarts at
@@ -202,7 +202,7 @@ def collect_policy_dataset(
         len(valid_count) + 1, dtype=torch.int64, device=valid_count.device
     )
     offsets[1:] = valid_count.cumsum(dim=0)
-    dataset = PolicyDataset(
+    dataset = PlacerDataset(
         boxes=torch.cat(boxes_parts),
         count=torch.cat(count_parts),
         items=torch.cat(items_parts),

@@ -1,6 +1,6 @@
 """Train a 3D value network on 1.2 x 0.8 m pallets with uniform items (0.1 to 0.4 m).
 
-Run with ``uv run python scripts/binpack3d/train.py --run-name <name>``. The settings
+Run with ``uv run python scripts/binpack3d/training/train_value.py --run-name <name>``. The settings
 are the constants below; the flags override some of them (the bin height defaults
 to 1.0 m). Logs, the trained weights and ``config.json`` (every setting and the
 git commit) go to ``runs/binpack3d/<name>/``.

@@ -1,6 +1,6 @@
 """Plot the learning curve of each 3D run against the random policy with the same m.
 
-Run with ``uv run python scripts/binpack3d/experiments/compare.py``. For each run in
+Run with ``uv run python experiments/selection_window/compare.py``. For each run in
 ``runs/binpack3d/m-ablation-k6/`` it reads ``eval/fill`` from TensorBoard,
 evaluates ``random_actions`` with the same selection window on the same
 evaluation set, and draws one panel. The figure goes to
@@ -105,7 +105,7 @@ def main() -> None:
 
     metadata = {
         "date": date.today().isoformat(),
-        "script": "scripts/binpack3d/experiments/compare.py",
+        "script": "experiments/selection_window/compare.py",
         "what": (
             "Learned curve: eval/fill logged during training (greedy policy, "
             "evaluated every eval_every rounds). Random line: random_actions "

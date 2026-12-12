@@ -1,4 +1,4 @@
-"""Policies that need no training, and the type every policy has."""
+"""Random and learned packing policies and their common action interface."""
 
 from collections.abc import Callable
 

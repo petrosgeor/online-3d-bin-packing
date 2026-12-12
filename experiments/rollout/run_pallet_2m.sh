@@ -1,29 +1,32 @@
 #!/usr/bin/env bash
-# Evaluate certainty-equivalence box-order lookahead on the trained 2 m pallet
-# value network and frozen placer (runs/binpack3d/pallet-2m-k10/m10, k = 10,
-# m = 10, max_items = 240), one depth after another.
-# Depths l = 1, 2, 3 (tag l<l>): each step plans over box sequences of length
-# l with the mean item (0.25, 0.25, 0.25) filling newly revealed slots.
-# 3 configurations in all.
+# Evaluate certainty-equivalence rollout planning on the trained 2 m pallet
+# value network (runs/binpack3d/pallet-2m-k6/m1, k = 6, m = 1, max_items = 240),
+# one configuration after another.
+# Depth H = 0 is the one-step greedy policy. For each depth H = 1..4, every
+# imagined arrival is the mean item (0.25, 0.25, 0.25) (certainty equivalence,
+# tag d<H>-ce). Only the 8 best root candidates by one-step score are rolled
+# out; inside the rollout the greedy base policy scores every candidate.
+# 5 configurations in all.
 #
 # Run it inside tmux so it outlives the terminal:
-#   tmux new-session -d -s binpack3d-lookahead-ablation -n eval scripts/binpack3d/experiments/run_lookahead_ablation.sh
+#   tmux new-session -d -s binpack3d-rollout-pallet-2m -n eval experiments/rollout/run_pallet_2m.sh
 #
-# Configuration <tag> writes runs/binpack3d/lookahead-pallet-2m-k10-m10/<tag>/result.json.
+# Configuration <tag> writes runs/binpack3d/rollout-pallet-2m-k6-m1/<tag>/result.json.
 # Its output goes to <tag>.log next to the folder while it runs, and then moves
 # into the folder as eval.log. A configuration whose folder exists is skipped.
 # A configuration that fails does not stop the queue; every exit code is
 # printed at the end.
 set -uo pipefail
-cd "$(dirname "$0")/../../.." || exit 1
+cd "$(dirname "$0")/../.." || exit 1
 
-RUN_DIR="runs/binpack3d/pallet-2m-k10/m10"
-EXPERIMENT="lookahead-pallet-2m-k10-m10"
-DEPTHS=(1 2 3)
+RUN_DIR="runs/binpack3d/pallet-2m-k6/m1"
+EXPERIMENT="rollout-pallet-2m-k6-m1"
+TOP_K=8
+DEPTHS=(1 2 3 4)
 tags=()
 declare -A exit_code
 
-# Evaluate one configuration: run_config <tag> <eval_lookahead.py flags...>
+# Evaluate one configuration: run_config <tag> <eval_rollout.py flags...>
 run_config() {
   local tag=$1
   shift
@@ -37,11 +40,10 @@ run_config() {
     return
   fi
   echo "=== Starting ${tag} ($(date)) ==="
-  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-    uv run python scripts/binpack3d/eval_lookahead.py \
+  uv run python scripts/binpack3d/evaluation/eval_rollout.py \
     --run-dir "${RUN_DIR}" --out-dir "${out}" "$@" 2>&1 | tee "${log}"
   exit_code[${tag}]=${PIPESTATUS[0]}
-  # The folder exists only if eval_lookahead.py finished; otherwise the log
+  # The folder exists only if eval_rollout.py finished; otherwise the log
   # stays next to it.
   if [ -d "${out}" ]; then
     mv "${log}" "${out}/eval.log"
@@ -50,8 +52,10 @@ run_config() {
 }
 
 mkdir -p "runs/binpack3d/${EXPERIMENT}"
+run_config d0 --depth 0
 for d in "${DEPTHS[@]}"; do
-  run_config "l${d}" --depth "${d}"
+  run_config "d${d}-ce" --depth "${d}" --certainty-equivalent --samples 1 \
+    --top-k "${TOP_K}"
 done
 
 echo "=== All configurations finished ($(date)) ==="

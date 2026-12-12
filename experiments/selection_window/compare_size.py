@@ -1,6 +1,6 @@
 """Plot the learning curves of two network sizes at m = 1 against the random policy.
 
-Run with ``uv run python scripts/binpack3d/experiments/compare_size.py``. Reads ``eval/fill``
+Run with ``uv run python experiments/selection_window/compare_size.py``. Reads ``eval/fill``
 of the small network (``m-ablation-k6/m1``) and the larger one
 (``size-ablation-k6-m1/d128-l4``), evaluates ``random_actions`` on the same
 evaluation set, and writes ``figures/binpack3d/size-ablation-k6-m1/curves.{png,pdf}``.
