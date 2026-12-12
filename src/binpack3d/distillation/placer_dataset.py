@@ -17,6 +17,7 @@ import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 
+from binpack3d.distillation.collection import CollectionStats, validate_collection
 from binpack3d.env.environment import BinPackingEnv, Observation
 from binpack3d.env.indexing import candidate_parts_from_index
 from binpack3d.policies.random import random_actions
@@ -64,18 +65,6 @@ class PlacerDataset:
         """Read a dataset that ``save`` wrote, onto the CPU."""
         tensors = torch.load(path, map_location="cpu", weights_only=True)
         return cls(**tensors)
-
-
-@dataclass(frozen=True)
-class CollectionStats:
-    """The episodes that ended during one collection."""
-
-    episodes_finished: int
-    """Number of episodes that ended."""
-    full_list_episodes: int
-    """How many of them ended because the box list was full."""
-    mean_finished_fill: float | None
-    """Mean final fill of the episodes that ended; None if none ended."""
 
 
 def epsilon_greedy_actions(
@@ -128,24 +117,7 @@ def collect_placer_dataset(
             if ``epsilon`` is not in ``0 .. 1``, or if ``network`` and
             ``env`` differ in lookahead, selection window or device.
     """
-    for name, value in (("steps_per_bin", steps_per_bin), ("score_chunk", score_chunk)):
-        if value < 1:
-            raise ValueError(f"{name} must be at least 1, got {value}")
-    if not 0.0 <= epsilon <= 1.0:
-        raise ValueError(f"epsilon must be in 0..1, got {epsilon}")
-    if (network.lookahead, network.selection_window) != (
-        env.lookahead,
-        env.selection_window,
-    ):
-        raise ValueError(
-            f"network has lookahead {network.lookahead} and selection window "
-            f"{network.selection_window}, env has {env.lookahead} and "
-            f"{env.selection_window}"
-        )
-    network_device = next(network.parameters()).device
-    env_device = torch.empty(0, device=env.device).device  # "cuda" -> "cuda:0"
-    if network_device != env_device:
-        raise ValueError(f"network is on {network_device}, env is on {env_device}")
+    validate_collection(network, env, steps_per_bin, epsilon, score_chunk)
 
     m, max_items = env.selection_window, env.max_items
     boxes_parts: list[Float32[Tensor, "B max_items 6"]] = []
@@ -212,13 +184,4 @@ def collect_placer_dataset(
         offsets=offsets,
     )
 
-    fill = torch.cat(finished_fill) if finished_fill else torch.zeros(0)
-    full = (
-        torch.cat(finished_full) if finished_full else torch.zeros(0, dtype=torch.bool)
-    )
-    stats = CollectionStats(
-        episodes_finished=len(fill),
-        full_list_episodes=int(full.sum()),
-        mean_finished_fill=float(fill.mean()) if len(fill) > 0 else None,
-    )
-    return dataset, stats
+    return dataset, CollectionStats.from_episodes(finished_fill, finished_full)

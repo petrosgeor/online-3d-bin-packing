@@ -169,7 +169,7 @@ class BinPackingEnv:
         """Restart the bins where ``mask`` is true (all bins if ``mask`` is None).
 
         A restarted bin gets an empty box list and the item sequence of its next
-        episode. Other bins are left as they were.
+        episode. Other bins keep their state and their existing candidate table.
         """
         if mask is None:
             mask = torch.ones(self.batch_size, dtype=torch.bool)
@@ -178,7 +178,9 @@ class BinPackingEnv:
                 f"mask must be a bool tensor of shape ({self.batch_size},), "
                 f"got {mask.dtype} of shape {tuple(mask.shape)}"
             )
-        bins = mask.nonzero().flatten().tolist()
+        indices = mask.nonzero().flatten()
+        if self._started and len(indices) == 0:
+            return self.observation
 
         boxes, count = self._boxes.clone(), self._count.clone()
         sequences = self._sequences.clone()
@@ -190,7 +192,7 @@ class BinPackingEnv:
         #   window:    (B, k, 3)          the first k items, what the bin sees,
         #                                 padded with zero rows if k > max_items
         k = self.lookahead
-        for b in bins:
+        for b in indices.tolist():
             episode = int(self._next_episode[b])
             items: Float32[Tensor, "max_items 3"] = self._draw_sequence(b, episode)
             sequences[b] = items.to(self.device)
@@ -204,7 +206,10 @@ class BinPackingEnv:
         self._boxes, self._count = boxes, count
         self._sequences = sequences
         self._window, self._pointer = window, pointer
-        self._compute_legal_actions()
+        if not self._started or len(indices) == self.batch_size:
+            self._compute_legal_actions()
+        else:
+            self._compute_legal_actions(indices.to(self.device))
         self._started = True
         return self.observation
 
@@ -462,8 +467,10 @@ class BinPackingEnv:
             )
         return snapped
 
-    def _compute_legal_actions(self) -> None:
-        """Store the legal actions of every bin's current state, and its done flag.
+    def _compute_legal_actions(
+        self, bins_indices: Int64[Tensor, " n"] | None = None
+    ) -> None:
+        """Refresh legal actions and done flags for the listed bins, or all bins.
 
         ``landed_candidates`` builds them in four stages: corner points,
         footprints, landing, legality. The result is part of the observation,
@@ -472,14 +479,26 @@ class BinPackingEnv:
 
         A bin is done when it has no legal action.
         """
-        self._candidates, self._valid = landed_candidates(
-            self._boxes,
-            self._count,
-            self._window[:, : self.selection_window],
-            self.bin_size,
-            self.tolerance,
+        boxes, count = self._boxes, self._count
+        items = self._window[:, : self.selection_window]
+        if bins_indices is not None:
+            if len(bins_indices) == 0:
+                return
+            boxes = boxes[bins_indices]
+            count = count[bins_indices]
+            items = items[bins_indices]
+
+        candidates, valid = landed_candidates(
+            boxes, count, items, self.bin_size, self.tolerance
         )
-        self._done = ~self._valid.any(dim=1)
+        done = ~valid.any(dim=1)
+        if bins_indices is None:
+            self._candidates, self._valid, self._done = candidates, valid, done
+        else:
+            # Out-of-place updates preserve observations and done flags held by callers.
+            self._candidates = self._candidates.index_copy(0, bins_indices, candidates)
+            self._valid = self._valid.index_copy(0, bins_indices, valid)
+            self._done = self._done.index_copy(0, bins_indices, done)
 
 
 def _pad_items(

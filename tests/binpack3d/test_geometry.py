@@ -3,10 +3,49 @@
 import torch
 
 from binpack3d.env.afterstates import candidate_afterstates
-from binpack3d.env.candidates import landing_heights
+from binpack3d.env.candidates import landed_candidates, landing_heights
 from binpack3d.env.environment import BinPackingEnv
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.policies.random import random_actions
+
+
+def test_partial_reset_matches_full_candidate_recomputation(device: str) -> None:
+    env = BinPackingEnv(
+        batch_size=2,
+        bin_size=(1.0, 1.0, 1.0),
+        max_items=2,
+        lookahead=2,
+        selection_window=2,
+        generator=UniformGenerator(0.1, 0.3),
+        device=device,
+    )
+    # Fill the box list of bin 1 while leaving one packed box in bin 0.
+    obs = env.reset()
+    obs, _, _ = env.step(obs.valid.long().argmax(1))
+    before, _, done = env.step(obs.valid[1:].long().argmax(1), torch.tensor([1]))
+    old_candidates = before.candidates.clone()
+    old_valid = before.valid.clone()
+    obs = env.reset(done)
+
+    assert done.tolist() == [False, True] and not env.done.any()
+    assert torch.equal(before.candidates, old_candidates)
+    assert torch.equal(before.valid, old_valid)
+    assert obs.count.tolist() == [1, 0] and not obs.boxes[1].any()
+    assert torch.equal(obs.boxes[0], before.boxes[0])
+    assert torch.equal(obs.items[0], before.items[0])
+    assert torch.equal(obs.items[1], env.sequences[1])
+    assert env.episode_index.tolist() == [0, 1]
+
+    candidates, valid = landed_candidates(
+        obs.boxes, obs.count, obs.items, env.bin_size, env.tolerance
+    )
+    assert torch.equal(obs.candidates, candidates)
+    assert torch.equal(obs.valid, valid)
+    actions = valid.long().argmax(1)
+    after, _, done = env.step(actions)
+    bins = torch.arange(2, device=device)
+    assert torch.equal(after.boxes[bins, obs.count], candidates[bins, actions])
+    assert done.tolist() == [True, False]
 
 
 def test_packed_boxes_stay_inside_and_do_not_overlap(device: str) -> None:
