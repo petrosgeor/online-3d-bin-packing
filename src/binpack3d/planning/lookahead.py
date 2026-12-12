@@ -1,4 +1,4 @@
-"""Certainty-equivalent box-order lookahead with a learned placer policy."""
+"""Certainty-equivalent box-order search followed by optional policy rollout."""
 
 import torch
 from jaxtyping import Bool, Float32, Int64
@@ -9,29 +9,11 @@ from binpack3d.env.candidates import landed_candidates
 from binpack3d.env.environment import Observation
 from binpack3d.env.indexing import candidate_count
 from binpack3d.env.placement import append_item
+from binpack3d.planning.rollout import rollout_values
+from binpack3d.policies import Policy
 from binpack3d.policies.placer import PlacerNetwork
 from binpack3d.policy_iteration.acting import placer_item_candidates
 from binpack3d.policy_iteration.value import ValueNetwork
-
-
-def _score_values(
-    network: ValueNetwork,
-    boxes: Float32[Tensor, "N max_items 6"],
-    count: Int64[Tensor, " N"],
-    items: Float32[Tensor, "N k 3"],
-    bin_size: Float32[Tensor, " 3"],
-    score_chunk: int,
-) -> Float32[Tensor, " N"]:
-    """Evaluate ``network`` on ``N`` afterstates, ``score_chunk`` at a time."""
-    N = count.shape[0]
-    if N == 0:
-        return boxes.new_zeros(0)
-
-    parts: list[Float32[Tensor, " chunk"]] = []
-    for start in range(0, N, score_chunk):
-        rows = slice(start, start + score_chunk)
-        parts.append(network(boxes[rows], count[rows], items[rows], bin_size))
-    return torch.cat(parts)
 
 
 def box_lookahead_scores(
@@ -45,20 +27,23 @@ def box_lookahead_scores(
     depth: int,
     score_chunk: int,
     search_chunk: int = 32,
+    base_policy: Policy | None = None,
+    rollout_horizon: int = 0,
 ) -> tuple[Float32[Tensor, "B m"], Int64[Tensor, "B m"]]:
-    """Score each bin's window items with exact certainty-equivalent ``depth``-step lookahead.
+    """Search ``depth`` box choices and roll out ``base_policy`` for ``rollout_horizon`` steps.
 
     For each feasible root box slot ``u_0^1`` in ``0 .. m - 1``, evaluates:
 
-        Q_l(s_0, u_0^1) = max_{u_1^1, ..., u_{l-1}^1} [
+        Q_{l,H}(s_0, u_0^1) = max_{u_1^1, ..., u_{l-1}^1} [
             sum_{tau=0}^{l-1} r(s_tau, u_tau^1, mu_phi^2(s_tau, u_tau^1))
-            + V_theta(x_{l-1})
+            + V_H^mu(x_{l-1})
         ]
 
-    where ``mu_phi^2`` is ``placer``, ``s_{tau+1} = append(x_tau, mean_item)``
-    with all ``m`` window slots selectable at ``tau >= 1``. Branches that have
-    no legal placement at some ``tau >= 1`` terminate early with cumulative
-    reward ``sum_{t'=0}^{tau-1} r_{t'}`` and no leaf ``V_theta``.
+    The placer fixes each searched placement. From each leaf, V_H^mu adds
+    H policy rewards and the value of the last afterstate before maximizing
+    over branches. At H=0 it reduces to V_theta and needs no policy.
+    Both phases reveal the same mean item at each step. A branch with no
+    legal action keeps its accumulated reward and receives no leaf value.
 
     Returns ``(scores, root_candidates)`` of shape ``(B, m)``. Infeasible root
     slots have score ``-inf`` and candidate ``-1``.
@@ -72,6 +57,10 @@ def box_lookahead_scores(
     """
     if depth < 1:
         raise ValueError(f"depth must be at least 1, got {depth}")
+    if rollout_horizon < 0:
+        raise ValueError("rollout_horizon must be nonnegative")
+    if rollout_horizon > 0 and base_policy is None:
+        raise ValueError("a positive rollout horizon requires a base policy")
     for name, value in (
         ("score_chunk", score_chunk),
         ("search_chunk", search_chunk),
@@ -115,8 +104,35 @@ def box_lookahead_scores(
     m = selection_window
     device = obs.valid.device
 
+    mean_arriving = mean_item.to(device=device)
+
+    def continuation(
+        boxes: Float32[Tensor, "N max_items 6"],
+        count: Int64[Tensor, " N"],
+        items: Float32[Tensor, "N k 3"],
+    ) -> Float32[Tensor, " N"]:
+        # One expansion can produce m times as many leaves as parent states.
+        # Only positive horizons need to rebuild candidate tables at the leaves.
+        chunk_size = search_chunk if rollout_horizon else score_chunk
+        arrivals = mean_arriving.expand(len(count), rollout_horizon, 3)
+        values = boxes.new_empty(len(count))
+        for start in range(0, len(count), chunk_size):
+            rows = slice(start, start + chunk_size)
+            values[rows] = rollout_values(
+                network,
+                base_policy,
+                boxes[rows],
+                count[rows],
+                items[rows],
+                arrivals[rows],
+                m,
+                bin_size,
+                tolerance,
+                score_chunk,
+            )
+        return values
+
     with torch.no_grad():
-        mean_arriving: Float32[Tensor, " 3"] = mean_item.to(device=device)
         best_root_scores: Float32[Tensor, "B m"] = torch.full(
             (B, m), fill_value=-torch.inf, dtype=torch.float32, device=device
         )
@@ -146,10 +162,9 @@ def box_lookahead_scores(
         )
 
         if depth == 1:
-            values: Float32[Tensor, " M"] = _score_values(
-                network, f_boxes, f_count, f_items, bin_size, score_chunk
+            best_root_scores[item_bin, item_slot] = f_cum + continuation(
+                f_boxes, f_count, f_items
             )
-            best_root_scores[item_bin, item_slot] = f_cum + values
             return best_root_scores, root_candidates
 
         f_root_bin: Int64[Tensor, " M"] = item_bin
@@ -229,15 +244,9 @@ def box_lookahead_scores(
                 child_root_slot: Int64[Tensor, " children"] = alive_roots[child_local]
 
                 if is_final_depth:
-                    leaf_v: Float32[Tensor, " children"] = _score_values(
-                        network,
-                        child_boxes,
-                        child_count,
-                        child_items,
-                        bin_size,
-                        score_chunk,
+                    leaf_total = child_cum + continuation(
+                        child_boxes, child_count, child_items
                     )
-                    leaf_total: Float32[Tensor, " children"] = child_cum + leaf_v
                     leaf_root_idx: Int64[Tensor, " children"] = (
                         child_root_bin * m + child_root_slot
                     )
@@ -280,6 +289,8 @@ def box_lookahead_actions(
     depth: int,
     score_chunk: int,
     search_chunk: int = 32,
+    base_policy: Policy | None = None,
+    rollout_horizon: int = 0,
 ) -> Int64[Tensor, " B"]:
     """Choose each bin's best candidate via certainty-equivalent box lookahead.
 
@@ -302,6 +313,8 @@ def box_lookahead_actions(
         depth=depth,
         score_chunk=score_chunk,
         search_chunk=search_chunk,
+        base_policy=base_policy,
+        rollout_horizon=rollout_horizon,
     )
     has_finite: Bool[Tensor, " B"] = scores.isfinite().any(dim=1)
     if not has_finite.all():

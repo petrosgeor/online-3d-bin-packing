@@ -1,5 +1,6 @@
 """Truncated rollout and certainty-equivalent search over item order."""
 
+import pytest
 import torch
 
 from binpack3d.env.afterstates import candidate_afterstates
@@ -9,8 +10,10 @@ from binpack3d.env.generators import ConstantGenerator, UniformGenerator
 from binpack3d.env.indexing import candidate_parts_from_index
 from binpack3d.env.placement import append_item
 from binpack3d.planning.lookahead import box_lookahead_actions, box_lookahead_scores
-from binpack3d.planning.rollout import rollout_scores
+from binpack3d.planning.rollout import rollout_scores, rollout_values
+from binpack3d.policies.factorized import factorized_actions
 from binpack3d.policies.placer import PlacerNetwork, placer_actions
+from binpack3d.policies.selector import SelectorNetwork
 from binpack3d.policy_iteration.acting import (
     greedy_actions,
     one_step_item_scores,
@@ -107,6 +110,35 @@ def test_rollout_stops_before_adding_a_terminal_leaf_value(device: str) -> None:
         )
 
 
+def test_rollout_keeps_arrivals_and_returns_aligned_after_termination(
+    device: str,
+) -> None:
+    # Full-width, full-height boxes. Each row starts with one box already packed.
+    size = torch.ones(3, device=device)
+    boxes = torch.zeros(3, 4, 6, device=device)
+    boxes[:, 0, 3:] = torch.tensor(
+        [[0.2, 1, 1], [0.6, 1, 1], [0.3, 1, 1]], device=device
+    )
+    count = torch.ones(3, dtype=torch.long, device=device)
+    items = torch.zeros(3, 1, 3, device=device)
+    arrivals = torch.ones(3, 2, 3, device=device)
+    arrivals[:, :, 0] = torch.tensor(
+        [[0.9, 0.1], [0.3, 0.4], [0.3, 0.2]], device=device
+    )
+    value = _constant_value(1, 1, 0.125, device)
+
+    def first_legal(obs: Observation) -> torch.Tensor:
+        return obs.valid.long().argmax(dim=1)
+
+    returns = rollout_values(
+        value, first_legal, boxes, count, items, arrivals, 1, size, 1e-4, score_chunk=2
+    )
+    # The rows fit zero, one and two arrivals. Only the last gets a leaf value.
+    torch.testing.assert_close(
+        returns, returns.new_tensor([0.0, 0.3, 0.3 + 0.2 + 0.125])
+    )
+
+
 def _unit_bin(lengths: list[float], device: str) -> tuple[Observation, torch.Tensor]:
     """Full-height, full-width boxes reduce the problem to packing lengths."""
     size = torch.ones(3, device=device)
@@ -163,8 +195,11 @@ def test_lookahead_can_change_the_greedy_decision(device: str) -> None:
     assert chosen_slot(2) == 1
 
 
+@pytest.mark.parametrize(("depth", "horizon"), [(3, 0), (2, 1), (1, 2)])
 @torch.no_grad()
-def test_batched_search_matches_exhaustive_item_orders(device: str) -> None:
+def test_batched_search_matches_individual_branches(
+    device: str, depth: int, horizon: int
+) -> None:
     env = BinPackingEnv(
         batch_size=2,
         bin_size=(1.0, 1.0, 1.0),
@@ -180,21 +215,29 @@ def test_batched_search_matches_exhaustive_item_orders(device: str) -> None:
     torch.manual_seed(0)
     value = ValueNetwork(2, 2, width=16, feedforward_width=32).to(device)
     placer = PlacerNetwork(2, width=16, feedforward_width=32).to(device)
+    selector = SelectorNetwork(2, 2, width=16, feedforward_width=32).to(device)
 
-    # Follow one branch at a time, independently of the batched frontier.
-    def score(state: Observation, slot: int, depth: int) -> float:
-        action = placer_actions(placer, state, size, slot, 2)
+    def policy(state: Observation) -> torch.Tensor:
+        return factorized_actions(selector, placer, state, size)
+
+    # Enumerate each item order separately, then follow just one policy path.
+    def score(state: Observation, action: torch.Tensor, step: int) -> float:
         boxes, count, items, reward = candidate_afterstates(
             state, torch.zeros_like(action), action, 2, size
         )
-        if depth == 1:
+        if step == depth + horizon:
             return float(reward + value(boxes, count, items, size))
         window = append_item(items[:, :-1], mean[None])
         candidates, valid = landed_candidates(boxes, count, window, size, env.tolerance)
+        if not valid.any():
+            return float(reward)
         child = Observation(boxes, count, window, candidates, valid)
+        if step >= depth:
+            return float(reward) + score(child, policy(child), step + 1)
         slots = valid.reshape(2, -1).any(1).nonzero().flatten().tolist()
         return float(reward) + max(
-            (score(child, i, depth - 1) for i in slots), default=0.0
+            score(child, placer_actions(placer, child, size, i, 2), step + 1)
+            for i in slots
         )
 
     scores, roots = box_lookahead_scores(
@@ -205,18 +248,49 @@ def test_batched_search_matches_exhaustive_item_orders(device: str) -> None:
         size,
         env.tolerance,
         mean,
-        depth=3,
+        depth=depth,
         score_chunk=5,
         search_chunk=3,
+        base_policy=policy if horizon else None,
+        rollout_horizon=horizon,
     )
     for b in range(2):
         single = obs.subset(torch.tensor([b], device=device))
-        expected = [score(single, i, 3) for i in range(2)]
+        actions = [placer_actions(placer, single, size, i, 2) for i in range(2)]
+        expected = [score(single, action, 1) for action in actions]
         torch.testing.assert_close(
             scores[b], scores.new_tensor(expected), atol=1e-5, rtol=1e-5
         )
-        for i in range(2):
-            assert roots[b, i] == placer_actions(placer, single, size, i, 2)[0]
+        assert torch.equal(roots[b], torch.cat(actions))
+
+
+def test_rollout_precedes_maximization_over_second_boxes(device: str) -> None:
+    obs, size = _unit_bin([0.2, 0.55], device)
+    mean = torch.tensor([0.3, 1, 1], device=device)
+    value = _constant_value(2, 2, 0.125, device)
+    placer = PlacerNetwork(2, width=16, feedforward_width=32).to(device)
+
+    def first_legal(state: Observation) -> torch.Tensor:
+        return state.valid.long().argmax(dim=1)
+
+    scores, _ = box_lookahead_scores(
+        value,
+        placer,
+        obs,
+        2,
+        size,
+        1e-4,
+        mean,
+        depth=2,
+        score_chunk=8,
+        search_chunk=1,
+        base_policy=first_legal,
+        rollout_horizon=1,
+    )
+    # After 0.2 the larger second box (0.55) ends at 0.75. Choosing 0.3
+    # instead leaves room for another 0.3 and reaches the value estimate.
+    expected = [[0.2 + 0.3 + 0.3 + 0.125, 0.55 + 0.3]]
+    torch.testing.assert_close(scores, scores.new_tensor(expected))
 
 
 def test_dead_branch_keeps_its_reward_while_other_branches_continue(

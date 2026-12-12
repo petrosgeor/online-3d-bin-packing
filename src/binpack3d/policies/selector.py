@@ -1,5 +1,9 @@
 """Select a window item by scoring its contextualized state token."""
 
+import json
+import math
+from pathlib import Path
+
 import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor, nn
@@ -144,3 +148,45 @@ class SelectorNetwork(nn.Module):
         selectable: Float32[Tensor, "B m D"] = encoded[:, 1 + n : 1 + n + m]
         logits = self.logit_head(selectable).squeeze(-1)
         return logits.masked_fill(~item_feasible, -torch.inf)
+
+
+def load_selector(
+    checkpoint_path: Path,
+    lookahead: int,
+    selection_window: int,
+    bin_size: tuple[float, float, float],
+    device: str | torch.device,
+) -> SelectorNetwork:
+    """Load a frozen selector trained for this window and bin geometry."""
+    config_path = checkpoint_path.parent / "config.json"
+    cfg = json.loads(config_path.read_text())
+    if cfg.get("kind") != "selector":
+        raise ValueError(f"expected selector config in {config_path}")
+    if (cfg["lookahead"], cfg["selection_window"]) != (lookahead, selection_window):
+        raise ValueError(
+            f"selector has k={cfg['lookahead']}, m={cfg['selection_window']}, "
+            f"expected k={lookahead}, m={selection_window}"
+        )
+    saved_bin = cfg["bin_size"]
+    if len(saved_bin) != 3 or not all(
+        math.isclose(a, b, rel_tol=0.0, abs_tol=1e-6)
+        for a, b in zip(saved_bin, bin_size, strict=True)
+    ):
+        raise ValueError(
+            f"selector has bin_size {tuple(saved_bin)}, expected {bin_size}"
+        )
+
+    selector = SelectorNetwork(
+        lookahead=lookahead,
+        selection_window=selection_window,
+        width=cfg["width"],
+        num_encoder_layers=cfg["enc_layers"],
+        num_heads=cfg["num_heads"],
+        feedforward_width=cfg["feedforward_width"],
+    ).to(device)
+    selector.load_state_dict(
+        torch.load(checkpoint_path, map_location=device, weights_only=True)
+    )
+    selector.eval()
+    selector.requires_grad_(False)
+    return selector

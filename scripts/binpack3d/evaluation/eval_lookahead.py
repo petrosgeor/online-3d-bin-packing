@@ -1,11 +1,13 @@
-"""Evaluate certainty-equivalence box-order lookahead on a trained 3D value network.
+"""Evaluate certainty-equivalent box-order search with optional neural rollout.
 
 Run with ``uv run python scripts/binpack3d/evaluation/eval_lookahead.py --depth 1``.
 Reads model architecture, problem dimensions, placer checkpoint (unless
 overridden by ``--placer``) and evaluation set settings from
 ``<run-dir>/config.json``. Each lookahead step uses the frozen placer to choose
 one placement per feasible window box and fills newly revealed lookahead slots
-with the mean item ``(min_size + max_size) / 2`` snapped to the lattice. With
+with the mean item ``(min_size + max_size) / 2`` snapped to the lattice.
+With a positive ``--rollout-horizon``, the selector and the same placer
+continue each leaf under mean arrivals before the value estimate. With
 ``--out-dir``, the settings and the fill of every episode go to
 ``<out-dir>/result.json`` once the evaluation has finished.
 """
@@ -15,6 +17,7 @@ import json
 import subprocess
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -26,7 +29,10 @@ from binpack3d.env.environment import Observation
 from binpack3d.env.generators import UniformGenerator
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.planning.lookahead import box_lookahead_actions
+from binpack3d.policies import Policy
+from binpack3d.policies.factorized import factorized_actions
 from binpack3d.policies.placer import load_placer
+from binpack3d.policies.selector import load_selector
 from binpack3d.policy_iteration.value import ValueNetwork
 
 DEFAULT_RUN_DIR = Path("runs/binpack3d/pallet-2m-k10/m10")
@@ -54,12 +60,18 @@ def main(
     search_chunk: int,
     episodes_per_bin: int | None,
     out_dir: Path | None,
+    selector: Path | None = None,
+    rollout_horizon: int = 0,
 ) -> None:
-    """Load a value network and frozen placer and evaluate box-order lookahead."""
+    """Evaluate the frozen networks on the value run's fixed item sequences."""
     if out_dir is not None and out_dir.exists():
         raise FileExistsError(f"{out_dir} already exists")
     if depth < 1:
         raise ValueError(f"depth must be at least 1, got {depth}")
+    if rollout_horizon < 0:
+        raise ValueError("--rollout-horizon must be nonnegative")
+    if rollout_horizon > 0 and selector is None:
+        raise ValueError("a positive --rollout-horizon requires --selector")
     if search_chunk < 1:
         raise ValueError(f"search_chunk must be at least 1, got {search_chunk}")
 
@@ -136,6 +148,15 @@ def main(
         eval_set.tolerance,
     )
 
+    base_policy: Policy | None = None
+    if rollout_horizon > 0 and selector is not None:
+        selector_network = load_selector(
+            selector, lookahead, selection_window, bin_size, device
+        )
+        base_policy = partial(
+            factorized_actions, selector_network, placer_network, bin_size=eval_bin_size
+        )
+
     def policy(obs: Observation) -> Int64[Tensor, " B"]:
         return box_lookahead_actions(
             network=network,
@@ -148,9 +169,12 @@ def main(
             depth=depth,
             score_chunk=score_chunk,
             search_chunk=search_chunk,
+            base_policy=base_policy,
+            rollout_horizon=rollout_horizon,
         )
 
     if device == "cuda":
+        torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
 
     start = time.perf_counter()
@@ -163,8 +187,10 @@ def main(
     print(f"device: {device}")
     print(f"run: {run_dir / checkpoint}")
     print(f"placer: {placer_path}")
+    if base_policy is not None:
+        print(f"selector: {selector}")
     print(
-        f"depth: {depth}, search_chunk: {search_chunk}, "
+        f"depth: {depth}, rollout_horizon: {rollout_horizon}, search_chunk: {search_chunk}, "
         f"episodes: {eval_set.num_episodes}"
     )
     print(f"mean fill: {mean_fill:.4f}")
@@ -183,9 +209,11 @@ def main(
             "run_dir": str(run_dir),
             "checkpoint": checkpoint,
             "placer": str(placer_path),
+            "selector": str(selector) if base_policy is not None else None,
             "lookahead": lookahead,
             "selection_window": selection_window,
             "depth": depth,
+            "rollout_horizon": rollout_horizon,
             "score_chunk": score_chunk,
             "search_chunk": search_chunk,
             "mean_item": mean_item.tolist(),
@@ -210,7 +238,15 @@ if __name__ == "__main__":
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
     parser.add_argument("--checkpoint", default="network.pt")
     parser.add_argument("--placer", type=Path, default=None)
-    parser.add_argument("--depth", type=int, default=1)
+    parser.add_argument(
+        "--depth", type=int, default=1, help="Explicit box choices (ell)"
+    )
+    parser.add_argument(
+        "--rollout-horizon", type=int, default=0, help="Policy steps per leaf (H)"
+    )
+    parser.add_argument(
+        "--selector", type=Path, help="Selector checkpoint, required for H > 0"
+    )
     parser.add_argument("--search-chunk", type=int, default=32)
     parser.add_argument("--episodes-per-bin", type=int, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -220,6 +256,8 @@ if __name__ == "__main__":
         checkpoint=args.checkpoint,
         placer=args.placer,
         depth=args.depth,
+        rollout_horizon=args.rollout_horizon,
+        selector=args.selector,
         search_chunk=args.search_chunk,
         episodes_per_bin=args.episodes_per_bin,
         out_dir=args.out_dir,

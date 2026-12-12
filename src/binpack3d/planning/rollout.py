@@ -1,4 +1,4 @@
-"""Inference-time planning: Monte Carlo truncated rollout over a value network."""
+"""Truncated policy rollout from afterstates or candidate placements."""
 
 import torch
 from jaxtyping import Bool, Float32, Int64
@@ -72,12 +72,74 @@ def _score_leaves(
     N = count.shape[0]
     if N == 0:
         return boxes.new_zeros(0)
+    if N <= score_chunk:
+        return network(boxes, count, items, bin_size)
 
     parts: list[Float32[Tensor, " chunk"]] = []
     for start in range(0, N, score_chunk):
         rows = slice(start, start + score_chunk)
         parts.append(network(boxes[rows], count[rows], items[rows], bin_size))
     return torch.cat(parts)
+
+
+@torch.no_grad()
+def rollout_values(
+    network: ValueNetwork,
+    base_policy: Policy | None,
+    boxes: Float32[Tensor, "N max_items 6"],
+    count: Int64[Tensor, " N"],
+    items: Float32[Tensor, "N k 3"],
+    arrivals: Float32[Tensor, "N H 3"],
+    selection_window: int,
+    bin_size: Float32[Tensor, " 3"],
+    tolerance: float,
+    score_chunk: int,
+) -> Float32[Tensor, " N"]:
+    """Estimate V_H^mu for one batch of afterstates, excluding the root reward.
+
+    Row n follows the supplied sequence arrivals[n] for up to H policy steps.
+    An early stop keeps the rewards earned so far. Only trajectories reaching
+    the horizon receive a leaf value. At H=0 this is just V_theta.
+    """
+    if score_chunk < 1:
+        raise ValueError("score_chunk must be positive")
+    if arrivals.shape[0] != len(count):
+        raise ValueError("expected one arrival sequence per afterstate")
+    horizon = arrivals.shape[1]
+    if horizon == 0:
+        return _score_leaves(network, boxes, count, items, bin_size, score_chunk)
+    if base_policy is None:
+        raise ValueError("a positive rollout horizon requires a base policy")
+
+    # As trajectories terminate, keep the original row for arrivals and returns.
+    active = torch.arange(len(count), device=count.device)
+    returns = boxes.new_zeros(len(count))
+    if len(active) == 0:
+        return returns
+    for step in range(horizon):
+        window = append_item(items[:, :-1], arrivals[active, step])
+        candidates, valid = landed_candidates(
+            boxes, count, window[:, :selection_window], bin_size, tolerance
+        )
+        obs = Observation(boxes, count, window, candidates, valid)
+        alive = valid.any(dim=1).nonzero().flatten()
+        if len(alive) == 0:
+            return returns
+        if len(alive) < len(active):
+            active = active[alive]
+            obs = obs.subset(alive)
+
+        actions = base_policy(obs)
+        rows = torch.arange(len(active), device=count.device)
+        boxes, count, items, reward = candidate_afterstates(
+            obs, rows, actions, selection_window, bin_size
+        )
+        returns[active] += reward
+
+    returns[active] += _score_leaves(
+        network, boxes, count, items, bin_size, score_chunk
+    )
+    return returns
 
 
 def rollout_scores(
@@ -188,81 +250,21 @@ def rollout_scores(
             active_bin: Int64[Tensor, " chunk"] = bin_index[pair_idx]
             chunk_candidate: Int64[Tensor, " chunk"] = candidate_index[pair_idx]
 
-            # Step tau = 0: place the root candidate deterministically.
-            active_boxes: Float32[Tensor, "A max_items 6"]
-            active_count: Int64[Tensor, " A"]
-            active_items: Float32[Tensor, "A k 3"]
-            reward_0: Float32[Tensor, " chunk"]
-            active_boxes, active_count, active_items, reward_0 = candidate_afterstates(
+            boxes, count, items, reward = candidate_afterstates(
                 obs, active_bin, chunk_candidate, selection_window, bin_size
             )
-            chunk_return: Float32[Tensor, " chunk"] = reward_0.clone()
-            alive_slots: Int64[Tensor, " A"] = torch.arange(end - start, device=device)
-
-            # Steps tau = 1 .. H: reveal an imagined arrival and act with base_policy.
-            for step in range(depth):
-                if len(alive_slots) == 0:
-                    break
-
-                arriving: Float32[Tensor, "A 3"] = arrivals[
-                    active_bin, active_sample, step
-                ]
-                sim_items: Float32[Tensor, "A k 3"] = append_item(
-                    active_items[:, :-1, :], arriving
-                )
-                candidates: Float32[Tensor, "A C 6"]
-                valid: Bool[Tensor, "A C"]
-                candidates, valid = landed_candidates(
-                    active_boxes,
-                    active_count,
-                    sim_items[:, :selection_window],
-                    bin_size,
-                    tolerance,
-                )
-
-                still_alive: Bool[Tensor, " A"] = valid.any(dim=1)
-                alive_slots = alive_slots[still_alive]
-                if len(alive_slots) == 0:
-                    break
-
-                active_boxes = active_boxes[still_alive]
-                active_count = active_count[still_alive]
-                sim_items = sim_items[still_alive]
-                active_bin = active_bin[still_alive]
-                active_sample = active_sample[still_alive]
-
-                sim_obs = Observation(
-                    boxes=active_boxes,
-                    count=active_count,
-                    items=sim_items,
-                    candidates=candidates[still_alive],
-                    valid=valid[still_alive],
-                )
-                actions: Int64[Tensor, " A"] = base_policy(sim_obs)
-                every_active: Int64[Tensor, " A"] = torch.arange(
-                    len(alive_slots), device=device
-                )
-                reward_step: Float32[Tensor, " A"]
-                active_boxes, active_count, active_items, reward_step = (
-                    candidate_afterstates(
-                        sim_obs, every_active, actions, selection_window, bin_size
-                    )
-                )
-                chunk_return[alive_slots] += reward_step
-
-            # Leaf value for trajectories that stayed alive through step H.
-            if len(alive_slots) > 0:
-                leaf_values: Float32[Tensor, " A"] = _score_leaves(
-                    network,
-                    active_boxes,
-                    active_count,
-                    active_items,
-                    bin_size,
-                    score_chunk,
-                )
-                chunk_return[alive_slots] += leaf_values
-
-            trajectory_returns[start:end] = chunk_return
+            trajectory_returns[start:end] = reward + rollout_values(
+                network,
+                base_policy,
+                boxes,
+                count,
+                items,
+                arrivals[active_bin, active_sample],
+                selection_window,
+                bin_size,
+                tolerance,
+                score_chunk,
+            )
 
         # 4. Average over the M scenarios and scatter into (B, C).
         pair_scores: Float32[Tensor, " N"] = trajectory_returns.reshape(N, M).mean(
