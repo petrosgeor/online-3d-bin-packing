@@ -77,7 +77,7 @@ def main() -> None:
     ax.set_title(
         f"Network size, k = {first['lookahead']}, m = {first['selection_window']}"
     )
-    ax.set_xlabel("Training round")
+    ax.set_xlabel("API iteration")
     ax.set_ylabel(f"Mean fill ratio ({episodes} episodes)")
     ax.set_ylim(0.0, 1.0)
     ax.grid(True, linestyle=":", alpha=0.5)

@@ -122,7 +122,7 @@ def plot_learning_curves(
     )
 
     ax.set_title(r"2 m pallet ($k = 10$): training curves and planning references")
-    ax.set_xlabel("Training round")
+    ax.set_xlabel("API iteration")
     ax.set_ylabel("Mean fill ratio (256 episodes)")
     ax.set_xlim(0, max(m10_rounds))
     ax.set_ylim(0.26, 0.79)

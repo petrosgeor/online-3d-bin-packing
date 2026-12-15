@@ -88,7 +88,7 @@ def main() -> None:
         ax.plot(rounds, fills, color="#1f77b4", label="Learned")
         ax.axhline(baseline, color="#d62728", linestyle="--", label="Random")
         ax.set_title(f"m = {m}")
-        ax.set_xlabel("Training round")
+        ax.set_xlabel("API iteration")
         ax.grid(True, linestyle=":", alpha=0.5)
 
     first = configs[0]
