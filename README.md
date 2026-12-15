@@ -1,100 +1,122 @@
-# binpack2d
+# Online 3D bin packing
 
-2D online bin packing as a reinforcement learning environment, written from scratch in PyTorch.
+Boxes arrive one at a time. Once a box lands, it stays put. A placement that
+fills a gap now can leave too little room for the next box. How far ahead
+should the agent plan, and which choices can it leave to a learned policy?
 
-Rectangles with integer sides arrive one at a time and go into a single W x H grid. The agent sees the next k items and may place any of the first m. The reward is the area placed, so an episode's return is its fill ratio. Items come either from a uniform random generator or from cutting the bin into pieces and shuffling them, in which case a perfect packing exists.
+This project implements the packing environment, approximate policy iteration,
+policy distillation and planning in PyTorch.
 
-## Status
+## Searching over box order
 
-The package has three parts: `env/` (the environment), `policies/` (the policy type) and `policy_iteration/` (the method).
+The agent sees ten boxes and can pack any one of them. A learned placer
+proposes one position per box. The planner searches over the first few box
+choices, then a learned selector chooses the remaining boxes in each simulated
+sequence. A value network estimates the fill beyond that horizon. The agent
+executes the first placement and replans after the next arrival.
 
-- Batched environment with action masks (`env/environment.py`, `env/placement.py`).
-- Afterstate value network (`policy_iteration/value.py`) and a greedy one-step lookahead policy over it (`policy_iteration/acting.py`).
-- Rollout collection with Monte Carlo targets (`policy_iteration/collection.py`) and evaluation on fixed item sequences (`evaluation.py`).
-- Training loop (`policy_iteration/training.py`) in progress.
+With three choices ahead, how much does searching the last choice help?
 
-## Usage
+| Choices searched | Choices made by the selector | Maximum leaves | Mean fill |
+|---:|---:|---:|---:|
+| 3 | 0 | 1,000 | 74.83% |
+| 2 | 1 | 100 | 74.87% |
+| 1 | 2 | 10 | 74.22% |
+
+Letting the selector make the last choice changed mean fill by
++0.04 ± 0.11 percentage points. Giving it the second choice as well cost
+0.65 ± 0.11 points. The errors are paired standard errors over 256 fixed
+episodes with one training seed. Leaf counts bound the size of the search
+tree. They do not measure runtime.
+
+## Try the environment
+
+Install [uv](https://docs.astral.sh/uv/) and run `uv sync --locked` from the
+repository root. Run the following in `uv run python` to pack the first valid
+candidate in each of eight bins.
 
 ```python
-import torch
-from binpack2d import BinPackingEnv, CuttingGenerator
+from binpack3d import BinPackingEnv, UniformGenerator
 
 env = BinPackingEnv(
     batch_size=8,
-    height=10,
-    width=10,
-    lookahead=3,
-    selection_window=2,
-    generator=CuttingGenerator(num_items=12),
-    seed=0,
-)
-obs = env.reset()  # obs.grid (B, H, W), obs.items (B, k, 2), obs.mask (B, m, H, W)
-
-actions = torch.zeros(8, 3, dtype=torch.int64)  # (item_index, row, col) per bin
-obs, reward, done = env.step(actions)  # raises ValueError on an invalid action
-obs = env.reset(done)  # finished bins must be reset before the next step
-```
-
-For a given seed, bin b's j-th episode always gets the same item sequence, whatever the lookahead, selection window, policy or reset schedule.
-
-## binpack3d
-
-A second package in the same repository: 3D online bin packing with continuous sizes. Boxes with float sides, in metres, go into one bin of X x Y x Z. The state is the list of placed boxes, not a grid, so its memory does not depend on a spatial resolution.
-
-The package has the same three parts as `binpack2d`: `env/` (the environment, candidate generation, placement and afterstates), `policies/` (the policy type) and `policy_iteration/` (the value network, acting, collection and fitting). The training loop and evaluation are not written yet.
-
-Rules of the environment:
-
-- The geometry is exact: no physics and no stability rule. A box rests on the highest box under its footprint, or on the floor. Overhang is allowed. Items are not rotated.
-- All sizes and coordinates are float32 numbers snapped to a lattice of pitch `tolerance` (default 0.0001 m). Two coordinates are compared with a margin of half a pitch, so a float rounding error cannot turn two touching boxes into overlapping ones.
-- Positions come from corner points: the four corners of the pallet floor and the four top-view corners of every placed box. Each point offers four placements per selectable item, one for each corner of the new box that can sit on the point.
-- The reward is the placed volume as a fraction of the bin volume, so an episode's return is its fill ratio.
-- A bin is done when none of its candidates is valid: either none of the first m items fits at a corner point, or the box list holds `max_items` boxes (`count == max_items`).
-
-An action is one integer, the flat index into a candidate table of shape `(m, max_items + 1, 4, 4)`:
-
-| axis | meaning |
-|---|---|
-| item | which of the first m visible items |
-| source | 0 is the pallet floor, j + 1 is the box placed j-th in the episode |
-| source corner | which corner of the source is the point |
-| new-box corner | which corner of the new box sits on the point |
-
-A corner of a top-view rectangle is coded as `b1 + 2 * b2`: `b1 = 1` is the high-x side and `b2 = 1` is the high-y side. `candidate_index_from_parts` and `candidate_parts_from_index` convert between the index and its four parts. A box keeps its source number for the whole episode, so an index names the same point at every step.
-
-```python
-from binpack3d import BinPackingEnv, UniformGenerator, candidate_parts_from_index
-
-env = BinPackingEnv(
-    batch_size=8,
-    bin_size=(1.2, 0.8, 1.0),
-    max_items=64,
-    lookahead=3,
+    bin_size=(1.2, 0.8, 2.0),
+    max_items=240,
+    lookahead=10,
+    selection_window=10,
     generator=UniformGenerator(min_size=0.1, max_size=0.4),
     seed=0,
 )
-# obs.boxes (B, max_items, 6), obs.count (B,), obs.items (B, k, 3),
-# obs.candidates (B, C, 6), obs.valid (B, C)
 obs = env.reset()
-
-actions = obs.valid.int().argmax(dim=1)  # the first valid candidate of each bin
-item, source, source_corner, box_corner = candidate_parts_from_index(
-    actions, selection_window=1, max_items=64
-)
-landed = obs.candidates[range(8), actions]  # the boxes these actions will add
-
-obs, reward, done = env.step(actions)  # raises ValueError on an invalid index
-obs = env.reset(done)  # finished bins must be reset before the next step
+actions = obs.valid.int().argmax(dim=1)
+obs, reward, done = env.step(actions)
+print(reward)  # Fraction of each bin filled by this placement
 ```
 
-Every observation carries `candidates` and `valid` for its state, so a policy knows the legal actions and the resulting boxes before it chooses.
+The agent sees the next `lookahead` boxes and can choose among the first
+`selection_window`. Each action indexes a row of `obs.candidates` containing
+the landed box coordinates. The [candidate generator](src/binpack3d/env/candidates.py)
+aligns box corners with points on the floor and packed boxes. A bin can run
+out of candidates even when a placement elsewhere would fit. Boxes stay
+axis-aligned with fixed orientation. Overhang is allowed and stability is
+not modelled.
 
-One limit: the corner points are a heuristic. An empty candidate list does not prove that no box fits. For example, on a 5 x 5 floor, four full-height boxes with a 1 x 3 footprint placed as a pinwheel leave a free 3 x 3 space in the centre, and none of the corners of that space is a corner point. The end of an episode therefore depends on this heuristic.
+## Reproduce the box-order comparison
+
+The full study requires training the models first. Checkpoints, datasets and
+logs are generated under `runs/binpack3d/` and are excluded from Git. Run the
+following stages in order on a GPU machine, one job at a time. Use a host
+`tmux` session for long runs. The shell queues leave an interactive shell open
+when they finish.
+
+First train a value network with fixed box order, then distill its placement
+scores into the placer.
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+uv run python scripts/binpack3d/training/train_value.py \
+  --run-name pallet-2m-k10/m1 --lookahead 10 --selection-window 1 \
+  --bin-height 2.0 --max-items 240 --rounds 400
+bash experiments/placer_distillation/run.sh
+```
+
+Use the frozen placer to train a second value network with ten selectable
+boxes. Collect its box scores and train the selector on those decisions.
+
+```bash
+uv run python scripts/binpack3d/training/train_value.py \
+  --run-name pallet-2m-k10/m10 --lookahead 10 --selection-window 10 \
+  --bin-height 2.0 --max-items 240 --rounds 400 \
+  --placer runs/binpack3d/placer/pallet-2m-k10-m1/network.pt
+uv run python scripts/binpack3d/collection/collect_selector_data.py \
+  --run-dir runs/binpack3d/pallet-2m-k10/m10 --out-name pallet-2m-k10-m10
+uv run python scripts/binpack3d/training/train_selector.py \
+  --data-dir runs/binpack3d/selector-data/pallet-2m-k10-m10 \
+  --run-name selector/pallet-2m-k10-m10 --temperature 0.003
+```
+
+Run the search and rollout queues separately. Each writes one `result.json`
+per configuration with episode fills in evaluation order. The plotting script
+pairs these outcomes against full search at the same horizon.
+
+```bash
+bash experiments/box_lookahead/run.sh
+bash experiments/box_lookahead/run_neural_rollout.sh
+uv run python experiments/box_lookahead/figure_neural_rollout.py
+```
+
+The comparison figure is written to
+`figures/binpack3d/pallet-2m-k10/box_order_rollout.pdf`.
 
 ## Development
 
+The [3D implementation](src/binpack3d/) and [tests](tests/binpack3d/) are
+organized by component. The earlier [2D environment](src/binpack2d/) uses
+an integer grid and is kept as a reference.
+
 ```bash
-uv sync
-uv run pytest
-uv run ruff check . && uv run ruff format --check .
+uv run pytest -q
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
 ```
