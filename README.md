@@ -1,122 +1,96 @@
 # Online 3D bin packing
 
-Boxes arrive one at a time. Once a box lands, it stays put. A placement that
-fills a gap now can leave too little room for the next box. How far ahead
-should the agent plan, and which choices can it leave to a learned policy?
+Boxes arrive one at a time. Once placed, a box cannot move. The goal is to
+pack as much volume as possible into a single bin. How far ahead should
+the agent plan, and which decisions can it leave to a learned policy?
 
-This project implements the packing environment, approximate policy iteration,
-policy distillation and planning in PyTorch.
+![The planner chooses one of ten boxes. The selected box appears in red in the buffer and as it lands on the pallet.](assets/packing.gif)
 
-## Searching over box order
+*Red marks the selected box. In this episode, the planner packed 96 boxes and filled 75.1% of the bin.*
 
-The agent sees ten boxes and can pack any one of them. A learned placer
-proposes one position per box. The planner searches over the first few box
-choices, then a learned selector chooses the remaining boxes in each simulated
-sequence. A value network estimates the fill beyond that horizon. The agent
-executes the first placement and replans after the next arrival.
+[PyTorch implementation](src/binpack3d/) · [Run the experiments](experiments/README.md)
 
-With three choices ahead, how much does searching the last choice help?
+## Which box, and where?
 
-| Choices searched | Choices made by the selector | Maximum leaves | Mean fill |
-|---:|---:|---:|---:|
-| 3 | 0 | 1,000 | 74.83% |
-| 2 | 1 | 100 | 74.87% |
-| 1 | 2 | 10 | 74.22% |
+The **lookahead** $k$ is the number of boxes visible in the buffer. The
+**selection window** $m$ limits the choice to the first $m$ boxes, with
+$1 \leq m \leq k$.
 
-Letting the selector make the last choice changed mean fill by
-+0.04 ± 0.11 percentage points. Giving it the second choice as well cost
-0.65 ± 0.11 points. The errors are paired standard errors over 256 fixed
-episodes with one training seed. Leaf counts bound the size of the search
-tree. They do not measure runtime.
+Each action $u=(u^1,u^2)$ specifies **which box** to pack ($u^1$) and
+**where to place it** ($u^2$). With $m=1$, the agent must pack in arrival
+order. With $m=k$, it can choose any visible box.
 
-## Try the environment
+Boxes keep their original orientation and drop straight down until they
+touch the floor or another box. The model allows overhangs and ignores
+stability.
 
-Install [uv](https://docs.astral.sh/uv/) and run `uv sync --locked` from the
-repository root. Run the following in `uv run python` to pack the first valid
-candidate in each of eight bins.
+## Planning
 
-```python
-from binpack3d import BinPackingEnv, UniformGenerator
+We use approximate policy iteration to learn an **afterstate value function**
+$V_\theta$. It predicts how much more of the bin the agent can fill after a
+given placement.
 
-env = BinPackingEnv(
-    batch_size=8,
-    bin_size=(1.2, 0.8, 2.0),
-    max_items=240,
-    lookahead=10,
-    selection_window=10,
-    generator=UniformGenerator(min_size=0.1, max_size=0.4),
-    seed=0,
-)
-obs = env.reset()
-actions = obs.valid.int().argmax(dim=1)
-obs, reward, done = env.step(actions)
-print(reward)  # Fraction of each bin filled by this placement
-```
+The planner looks ahead $T=\ell+H$ placements. It compares alternatives for
+the first $\ell$ decisions (**search depth**). On each branch, a policy
+$\mu$ then chooses one action per step for another $H$ decisions
+(**rollout horizon**). Unknown arrivals are represented by a box of mean size.
 
-The agent sees the next `lookahead` boxes and can choose among the first
-`selection_window`. Each action indexes a row of `obs.candidates` containing
-the landed box coordinates. The [candidate generator](src/binpack3d/env/candidates.py)
-aligns box corners with points on the floor and packed boxes. A bin can run
-out of candidates even when a placement elsewhere would fit. Boxes stay
-axis-aligned with fixed orientation. Overhang is allowed and stability is
-not modelled.
+![Two search steps branch into four paths. Each path continues for two policy steps and ends with a value estimate.](assets/planning.png)
 
-## Reproduce the box-order comparison
+The planner adds the fill gained along each path to the predicted remaining
+fill. It executes only the first action of the best path and replans when
+the next box arrives.
 
-The full study requires training the models first. Checkpoints, datasets and
-logs are generated under `runs/binpack3d/` and are excluded from Git. Run the
-following stages in order on a GPU machine, one job at a time. Use a host
-`tmux` session for long runs. The shell queues leave an interactive shell open
-when they finish.
+## Results
 
-First train a value network with fixed box order, then distill its placement
-scores into the placer.
+We draw each box dimension independently and uniformly from 0.1 to 0.4 m.
+The pallet floor measures 1.2 × 0.8 m. Each entry is the mean fill over
+256 episodes with fixed box sequences for each setting.
 
-```bash
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-uv run python scripts/binpack3d/training/train_value.py \
-  --run-name pallet-2m-k10/m1 --lookahead 10 --selection-window 1 \
-  --bin-height 2.0 --max-items 240 --rounds 400
-bash experiments/placer_distillation/run.sh
-```
+### Placement only · $k=6$, $m=1$
 
-Use the frozen placer to train a second value network with ten selectable
-boxes. Collect its box scores and train the selector on those decisions.
+The agent sees six boxes and must place the first. For each bin height we
+train a value network for 400 iterations of approximate policy iteration.
+At $H=0$ the greedy policy scores
+each placement by its immediate fill plus $V_\theta$. For $H>0$ we keep
+the eight highest-scoring placements (or fewer if necessary) and simulate
+$H$ more placements from each using the same greedy policy.
 
-```bash
-uv run python scripts/binpack3d/training/train_value.py \
-  --run-name pallet-2m-k10/m10 --lookahead 10 --selection-window 10 \
-  --bin-height 2.0 --max-items 240 --rounds 400 \
-  --placer runs/binpack3d/placer/pallet-2m-k10-m1/network.pt
-uv run python scripts/binpack3d/collection/collect_selector_data.py \
-  --run-dir runs/binpack3d/pallet-2m-k10/m10 --out-name pallet-2m-k10-m10
-uv run python scripts/binpack3d/training/train_selector.py \
-  --data-dir runs/binpack3d/selector-data/pallet-2m-k10-m10 \
-  --run-name selector/pallet-2m-k10-m10 --temperature 0.003
-```
+| Rollout horizon $H$ | 1 m bin | 2 m pallet |
+|---:|---:|---:|
+| 0 | 62.7% | 64.0% |
+| 1 | 65.0% | 66.2% |
+| 2 | 66.1% | 67.3% |
+| 3 | 66.9% | 67.9% |
+| 4 | 67.5% | 68.3% |
 
-Run the search and rollout queues separately. Each writes one `result.json`
-per configuration with episode fills in evaluation order. The plotting script
-pairs these outcomes against full search at the same horizon.
+The first simulated placement accounts for about half the gain from four
+rollout steps at both heights.
 
-```bash
-bash experiments/box_lookahead/run.sh
-bash experiments/box_lookahead/run_neural_rollout.sh
-uv run python experiments/box_lookahead/figure_neural_rollout.py
-```
+### Box order · $k=m=10$
 
-The comparison figure is written to
-`figures/binpack3d/pallet-2m-k10/box_order_rollout.pdf`.
+On the 2 m pallet, the agent can choose any of ten boxes. We distill two
+policies from value networks. A **placer** proposes one placement per
+feasible box. Search compares these proposals. During rollout, a **selector**
+picks one box and the same placer decides where it goes.
 
-## Development
+| Horizon $T$ | Search depth $\ell$ | Rollout steps $H$ | Max. leaves | Mean fill |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 0 | 10 | 71.87% |
+| 2 | 2 | 0 | 100 | 73.58% |
+| 2 | 1 | 1 | 10 | 73.37% |
+| 3 | 3 | 0 | 1,000 | 74.83% |
+| 3 | 2 | 1 | 100 | 74.87% |
+| 3 | 1 | 2 | 10 | 74.22% |
 
-The [3D implementation](src/binpack3d/) and [tests](tests/binpack3d/) are
-organized by component. The earlier [2D environment](src/binpack2d/) uses
-an integer grid and is kept as a reference.
+At $T=3$, letting the selector make the last choice reduced the maximum
+leaf count from 1,000 to 100 with little change in fill. Giving it the
+second choice as well reduced fill to 74.22%.
 
-```bash
-uv run pytest -q
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-```
+With search limited to the first choice, mean fill rose from 71.87% at
+$H=0$ to 75.37% at $H=5$. It peaked at **75.44%** at $H=7$, the setting
+shown in the animation above.
+
+<p align="center">
+  <img src="assets/rollout.png" width="510" alt="At search depth one, mean fill rises with rollout horizon and levels off near 75% after five steps.">
+</p>
