@@ -3,7 +3,8 @@
 Run all commands from the **repository root**. Install [uv](https://docs.astral.sh/uv/)
 and run `uv sync --locked` first. The environment example runs on CPU.
 For the full experiments, use a GPU and run one job at a time in a host
-`tmux` session. The shell queues leave an interactive shell open when done.
+`tmux` session. Run each queue separately. When it finishes, type `exit`
+to return from the shell it leaves open.
 
 Training writes settings, TensorBoard events and checkpoints under
 `runs/binpack3d/`. These outputs are excluded from Git. Use fresh training
@@ -100,7 +101,40 @@ uv run python experiments/box_lookahead/figure_neural_rollout.py
 The comparison figure is written to
 `figures/binpack3d/pallet-2m-k10/box_order_rollout.pdf`.
 
+## Distribution shift
+
+Run this after the box-order queues. The experiment uses the same value
+network, placer, selector and 256 evaluation sequences. It changes each
+box's aspect ratios with `--aspect-beta` while keeping its volume fixed.
+Simulated arrivals remain 0.25 m cubes.
+
+```bash
+bash experiments/distribution_shift/run.sh
+```
+
+The queue runs 18 evaluations. At $\beta=1$ it reuses the depth-three
+search and seven-step rollout results from the box-order queues.
+You can read the summary while the queue runs.
+
+```bash
+uv run python experiments/distribution_shift/summarize.py
+```
+
+The three gain columns compare each planner with the base policy
+(`standalone`) in percentage points, pairing episodes by sequence.
+An asterisk marks a reused result. Once all five rows show four fill
+values and zero `full_list` terminations, regenerate the README figure.
+
+```bash
+uv run python experiments/distribution_shift/figure.py
+```
+
+The script writes `figures/binpack3d/distribution_shift/shape-shift.png`.
+
 ## Development
+
+The [2D environment](../src/binpack2d/) is a separate grid reference.
+All experiments above use [binpack3d](../src/binpack3d/).
 
 ```bash
 uv run pytest -q
