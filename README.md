@@ -69,7 +69,7 @@ cannot rotate. The model allows overhangs and ignores stability.
 The reward is the fraction of the bin's volume occupied by the new box.
 
 $$
-r_t = r(s_t,u_t) = \frac{\operatorname{vol}(q_t^{u_t^1})}{\operatorname{vol}(\text{bin})}.
+r_t = r(s_t,u_t) = \frac{\mathrm{vol}(q_t^{u_t^1})}{\mathrm{vol}(\text{bin})}.
 $$
 
 The episode ends when none of the first $m$ boxes has a legal candidate
@@ -171,10 +171,11 @@ $c_i=\mu_\phi^2(s,i)$ per feasible box. The value network scores the
 proposals to select a box, then scores every legal placement of that box.
 
 $$
-\begin{aligned}
-i^* &= \underset{i\in U_1(s)}{\arg\max}\ Q_\theta(s,i,c_i),\\
-c^* &= \underset{c\in U_2(s,i^*)}{\arg\max}\ Q_\theta(s,i^*,c).
-\end{aligned}
+i^{\ast} = \underset{i\in U_1(s)}{\arg\max}\ Q_\theta(s,i,c_i),
+$$
+
+$$
+c^{\ast} = \underset{c\in U_2(s,i^{\ast})}{\arg\max}\ Q_\theta(s,i^{\ast},c).
 $$
 
 This reduces the cost to about $m+P$ value predictions. Only the first
