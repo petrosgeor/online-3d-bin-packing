@@ -83,6 +83,12 @@ $$
 
 ## Approximate policy iteration
 
+Our approach follows Bertsekas’s treatment of approximate policy
+iteration and rollout [\[1\]](#references). We learn a value function
+through successive rounds of policy evaluation and improvement. During
+planning, we use the same function to estimate the fill remaining
+beyond the search and rollout horizon.
+
 ### Afterstate value
 
 The placement is deterministic. Only the next arrival is uncertain.
@@ -189,11 +195,15 @@ $$
 
 ## Planning
 
-The planner looks ahead $T=\ell+H$ placements. It compares alternatives
-for the first $\ell$ decisions (**search depth**). From each leaf, it
-simulates another $H$ decisions with a policy (**rollout horizon**).
-We use the mean training dimensions for each unknown arrival, giving
-a cube with 0.25 m sides.
+Rollout [\[1\]](#references) evaluates a decision by simulating how a
+base policy would continue from it. We can search over several decisions
+before handing control to the base policy.
+
+For a planning horizon of $T=\ell+H$ placements, we search over the
+first $\ell$ decisions (**search depth**). From each leaf, the base
+policy simulates the next $H$ decisions (**rollout horizon**). We use
+the mean training dimensions for each unknown arrival, giving a cube
+with 0.25 m sides.
 
 ![Two search steps branch into four paths. Each path continues for two policy steps and ends with a value estimate.](assets/planning.png)
 
@@ -296,7 +306,17 @@ still uses a 0.25 m cube for each unknown arrival.
 
 ![Mean fill and gain over the base policy as boxes become more elongated. Wireframes show the same box at each value of beta.](assets/shape-shift.png)
 
-All three planners beat the base policy at every setting, but the
-gap did not consistently widen under distribution shift. Depth-three
-search improved mean fill by 5.86 percentage points on the training
-distribution, 6.80 on cubes and 5.61 on the most elongated boxes.
+All three planners beat the base policy across all five distributions.
+Their advantage did not consistently grow under distribution shift.
+
+As boxes became more elongated, replacing the learned selector with
+one-step value-based selection became more useful. From $\beta=1$ to
+$\beta=1.75$, the gain rose from 2.90 to 3.90 percentage points.
+Over the same range, the additional gain from searching three steps
+instead of one fell from 2.96 to 1.71 percentage points.
+
+## References
+
+[1] D. P. Bertsekas,
+*[Rollout, Policy Iteration, and Distributed Reinforcement Learning](https://web.mit.edu/dimitrib/www/dp_rollout_book.html)*.
+Athena Scientific, 2020.
