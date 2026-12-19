@@ -3,8 +3,9 @@ name = "online-bin-packing"
 version = "0.1.0"
 description = "Online 3D bin packing with approximate policy iteration and lookahead search in PyTorch."
 readme = "README.md"
+license = "MIT"
 authors = [
-    { name = "petrosgeor" }
+    { name = "Peter Georgoulas Wraight", email = "petrosgw00@gmail.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [

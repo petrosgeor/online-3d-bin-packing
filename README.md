@@ -320,3 +320,9 @@ instead of one fell from 2.96 to 1.71 percentage points.
 [1] D. P. Bertsekas,
 *[Rollout, Policy Iteration, and Distributed Reinforcement Learning](https://web.mit.edu/dimitrib/www/dp_rollout_book.html)*.
 Athena Scientific, 2020.
+
+## Author
+
+Peter Georgoulas Wraight
+
+[GitHub](https://github.com/petrosgeor) · [petrosgw00@gmail.com](mailto:petrosgw00@gmail.com)
