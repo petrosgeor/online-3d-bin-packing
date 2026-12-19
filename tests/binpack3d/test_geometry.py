@@ -1,11 +1,12 @@
 """Physical packing rules and the transition used for scoring placements."""
 
+import pytest
 import torch
 
 from binpack3d.env.afterstates import candidate_afterstates
 from binpack3d.env.candidates import landed_candidates, landing_heights
 from binpack3d.env.environment import BinPackingEnv
-from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.generators import AspectRatioGenerator, UniformGenerator
 from binpack3d.policies.random import random_actions
 
 
@@ -131,3 +132,23 @@ def test_afterstates_match_env_step(device: str) -> None:
     assert torch.equal(count, new_obs.count)
     assert torch.equal(items[:, :-1], new_obs.items[:, :-1])
     torch.testing.assert_close(rewards, actual_rewards)
+
+
+def test_aspect_ratio_generator_preserves_volume_and_scales_elongation() -> None:
+    base = UniformGenerator(0.1, 0.4)
+    raw = base.sample(64, torch.Generator().manual_seed(42))
+    # Ratios to a fixed axis also check that the transform never rotates a box.
+    ratios = raw[:, 1:] / raw[:, :1]
+    for beta in (0.0, 0.5, 1.0, 1.5, 1.75):
+        gen = AspectRatioGenerator(base, beta)
+        items = gen.sample(64, torch.Generator().manual_seed(42))
+        torch.testing.assert_close(
+            items.prod(dim=1), raw.prod(dim=1), atol=0, rtol=1e-6
+        )
+        torch.testing.assert_close(items[:, 1:] / items[:, :1], ratios.pow(beta))
+        if beta == 1.0:
+            assert torch.equal(items, raw)
+
+    for bad_beta in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            AspectRatioGenerator(base, bad_beta)

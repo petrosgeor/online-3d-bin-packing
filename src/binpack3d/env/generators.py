@@ -1,5 +1,6 @@
 """Item generators: each one produces the item sequence for one bin episode."""
 
+import math
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -44,6 +45,33 @@ class UniformGenerator:
     ) -> Float32[Tensor, "num_items 3"]:
         unit = torch.rand(num_items, 3, generator=rng)  # uniform in [0, 1)
         return self.min_size + (self.max_size - self.min_size) * unit
+
+
+class AspectRatioGenerator:
+    """Volume-preserving power transform of a base generator's aspect ratios.
+
+    For each item ``s = (dx, dy, dz)`` with geometric mean
+    ``g = (dx * dy * dz)^(1/3)``, returns ``g * (s / g)^beta``.
+    ``beta = 0`` yields cubes, ``beta = 1`` leaves ``base`` unchanged, and
+    ``beta > 1`` amplifies elongation while keeping volume fixed.
+    """
+
+    def __init__(self, base: ItemGenerator, beta: float) -> None:
+        if not math.isfinite(beta) or beta < 0.0:
+            raise ValueError(f"beta must be finite and nonnegative, got {beta}")
+        self.base = base
+        self.beta = beta
+
+    def sample(
+        self, num_items: int, rng: torch.Generator
+    ) -> Float32[Tensor, "num_items 3"]:
+        sizes = self.base.sample(num_items, rng)
+        if self.beta == 1.0:
+            return sizes
+        sizes64 = sizes.to(torch.float64)
+        geo = sizes64.prod(dim=1, keepdim=True).pow(1.0 / 3.0)
+        transformed = geo * (sizes64 / geo).pow(self.beta)
+        return transformed.to(torch.float32)
 
 
 class ConstantGenerator:
