@@ -1,4 +1,7 @@
-"""Evaluate certainty-equivalent box-order search with optional neural rollout.
+"""Compare the base policy with box-order search and optional neural rollout.
+
+Use --standalone for the selector and placer alone. The --aspect-beta transform
+applies only to actual arrivals. Search and rollout keep the training mean.
 
 Run with ``uv run python scripts/binpack3d/evaluation/eval_lookahead.py --depth 1``.
 Reads model architecture, problem dimensions, placer checkpoint (unless
@@ -21,12 +24,11 @@ from functools import partial
 from pathlib import Path
 
 import torch
-from jaxtyping import Float32, Int64
+from jaxtyping import Float32
 from torch import Tensor
 
 from binpack3d.env.candidates import snap_to_lattice
-from binpack3d.env.environment import Observation
-from binpack3d.env.generators import UniformGenerator
+from binpack3d.env.generators import AspectRatioGenerator, UniformGenerator
 from binpack3d.evaluation import EvaluationSet, evaluate
 from binpack3d.planning.lookahead import box_lookahead_actions
 from binpack3d.policies import Policy
@@ -62,6 +64,9 @@ def main(
     out_dir: Path | None,
     selector: Path | None = None,
     rollout_horizon: int = 0,
+    aspect_beta: float = 1.0,
+    standalone: bool = False,
+    log_every: int = 0,
 ) -> None:
     """Evaluate the frozen networks on the value run's fixed item sequences."""
     if out_dir is not None and out_dir.exists():
@@ -70,10 +75,16 @@ def main(
         raise ValueError(f"depth must be at least 1, got {depth}")
     if rollout_horizon < 0:
         raise ValueError("--rollout-horizon must be nonnegative")
-    if rollout_horizon > 0 and selector is None:
-        raise ValueError("a positive --rollout-horizon requires --selector")
+    if standalone and (depth != 1 or rollout_horizon != 0):
+        raise ValueError("--standalone cannot be combined with search or rollout")
+    if (standalone or rollout_horizon > 0) and selector is None:
+        raise ValueError(
+            "--standalone and positive --rollout-horizon require --selector"
+        )
     if search_chunk < 1:
         raise ValueError(f"search_chunk must be at least 1, got {search_chunk}")
+    if log_every < 0:
+        raise ValueError(f"log_every must be nonnegative, got {log_every}")
 
     started = datetime.now().isoformat(timespec="seconds")
     commit, uncommitted_changes = git_commit()
@@ -112,7 +123,7 @@ def main(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     min_size = float(config["min_size"])
     max_size = float(config["max_size"])
-    generator = UniformGenerator(min_size, max_size)
+    generator = AspectRatioGenerator(UniformGenerator(min_size, max_size), aspect_beta)
     eval_set = EvaluationSet(
         bin_size=bin_size,
         max_items=int(config["max_items"]),
@@ -123,33 +134,16 @@ def main(
         episodes_per_bin=num_episodes_per_bin,
     )
 
-    network = ValueNetwork(
-        lookahead=lookahead,
-        selection_window=selection_window,
-        width=int(config.get("width", 64)),
-        num_layers=int(config.get("layers", 2)),
-        num_heads=int(config.get("num_heads", 4)),
-        feedforward_width=int(config.get("feedforward_width", 128)),
-    ).to(device)
-    network.load_state_dict(
-        torch.load(run_dir / checkpoint, map_location=device, weights_only=True)
-    )
-    network.eval()
-    network.requires_grad_(False)
-
     placer_network = load_placer(placer_path, lookahead, bin_size, device)
 
     eval_bin_size: Float32[Tensor, " 3"] = snap_to_lattice(
         torch.tensor(eval_set.bin_size, dtype=torch.float32, device=device),
         eval_set.tolerance,
     )
-    mean_item: Float32[Tensor, " 3"] = snap_to_lattice(
-        torch.full((3,), (min_size + max_size) / 2, dtype=torch.float32, device=device),
-        eval_set.tolerance,
-    )
 
+    mean_item: Float32[Tensor, " 3"] | None = None
     base_policy: Policy | None = None
-    if rollout_horizon > 0 and selector is not None:
+    if selector is not None and (standalone or rollout_horizon > 0):
         selector_network = load_selector(
             selector, lookahead, selection_window, bin_size, device
         )
@@ -157,11 +151,36 @@ def main(
             factorized_actions, selector_network, placer_network, bin_size=eval_bin_size
         )
 
-    def policy(obs: Observation) -> Int64[Tensor, " B"]:
-        return box_lookahead_actions(
-            network=network,
-            placer=placer_network,
-            obs=obs,
+    policy: Policy
+    if standalone:
+        assert base_policy is not None
+        policy = base_policy
+    else:
+        network = ValueNetwork(
+            lookahead=lookahead,
+            selection_window=selection_window,
+            width=int(config.get("width", 64)),
+            num_layers=int(config.get("layers", 2)),
+            num_heads=int(config.get("num_heads", 4)),
+            feedforward_width=int(config.get("feedforward_width", 128)),
+        ).to(device)
+        network.load_state_dict(
+            torch.load(run_dir / checkpoint, map_location=device, weights_only=True)
+        )
+        network.eval()
+        network.requires_grad_(False)
+
+        mean_item = snap_to_lattice(
+            torch.full(
+                (3,), (min_size + max_size) / 2, dtype=torch.float32, device=device
+            ),
+            eval_set.tolerance,
+        )
+
+        policy = partial(
+            box_lookahead_actions,
+            network,
+            placer_network,
             selection_window=selection_window,
             bin_size=eval_bin_size,
             tolerance=eval_set.tolerance,
@@ -177,22 +196,26 @@ def main(
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
 
+    mode = "standalone" if standalone else f"l{depth}-h{rollout_horizon}"
+    print(
+        f"evaluating {mode} | aspect_beta={aspect_beta:g} | "
+        f"episodes={eval_set.num_episodes} | device={device}",
+        flush=True,
+    )
     start = time.perf_counter()
-    result = evaluate(eval_set, policy, lookahead, selection_window, device)
+    result = evaluate(
+        eval_set, policy, lookahead, selection_window, device, log_every=log_every
+    )
     elapsed = time.perf_counter() - start
 
     mean_fill = result.fill.mean().item()
     full_list_count = int(result.full_list.sum().item())
     peak = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else None
-    print(f"device: {device}")
-    print(f"run: {run_dir / checkpoint}")
+    if not standalone:
+        print(f"value: {run_dir / checkpoint}")
     print(f"placer: {placer_path}")
     if base_policy is not None:
         print(f"selector: {selector}")
-    print(
-        f"depth: {depth}, rollout_horizon: {rollout_horizon}, search_chunk: {search_chunk}, "
-        f"episodes: {eval_set.num_episodes}"
-    )
     print(f"mean fill: {mean_fill:.4f}")
     print(f"full list: {full_list_count}/{eval_set.num_episodes}")
     print(f"elapsed: {elapsed:.1f} s")
@@ -207,16 +230,18 @@ def main(
             "uncommitted_changes": uncommitted_changes,
             "device": device,
             "run_dir": str(run_dir),
-            "checkpoint": checkpoint,
+            "checkpoint": None if standalone else checkpoint,
+            "policy": "standalone" if standalone else "lookahead",
+            "aspect_beta": aspect_beta,
             "placer": str(placer_path),
             "selector": str(selector) if base_policy is not None else None,
             "lookahead": lookahead,
             "selection_window": selection_window,
-            "depth": depth,
-            "rollout_horizon": rollout_horizon,
+            "depth": None if standalone else depth,
+            "rollout_horizon": None if standalone else rollout_horizon,
             "score_chunk": score_chunk,
             "search_chunk": search_chunk,
-            "mean_item": mean_item.tolist(),
+            "mean_item": None if mean_item is None else mean_item.tolist(),
             "eval_seed": eval_set.seed,
             "eval_bins": eval_set.num_bins,
             "eval_episodes_per_bin": eval_set.episodes_per_bin,
@@ -245,7 +270,26 @@ if __name__ == "__main__":
         "--rollout-horizon", type=int, default=0, help="Policy steps per leaf (H)"
     )
     parser.add_argument(
-        "--selector", type=Path, help="Selector checkpoint, required for H > 0"
+        "--selector",
+        type=Path,
+        help="Selector checkpoint, required for H > 0 or --standalone",
+    )
+    parser.add_argument(
+        "--aspect-beta",
+        type=float,
+        default=1.0,
+        help="Volume-preserving aspect-ratio exponent (1.0 leaves items unchanged)",
+    )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Evaluate selector + placer directly without loading the value network",
+    )
+    parser.add_argument(
+        "--log-every",
+        type=int,
+        default=0,
+        help="Print evaluation progress every N steps and after each chunk (0 disables)",
     )
     parser.add_argument("--search-chunk", type=int, default=32)
     parser.add_argument("--episodes-per-bin", type=int, default=None)
@@ -258,6 +302,9 @@ if __name__ == "__main__":
         depth=args.depth,
         rollout_horizon=args.rollout_horizon,
         selector=args.selector,
+        aspect_beta=args.aspect_beta,
+        standalone=args.standalone,
+        log_every=args.log_every,
         search_chunk=args.search_chunk,
         episodes_per_bin=args.episodes_per_bin,
         out_dir=args.out_dir,

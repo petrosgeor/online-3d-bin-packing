@@ -86,27 +86,47 @@ def evaluate(
     lookahead: int,
     selection_window: int = 1,
     device: str | torch.device = "cpu",
+    *,
+    log_every: int = 0,
 ) -> Evaluation:
     """Play ``policy`` on every sequence of ``eval_set`` and return the outcomes.
 
     Chunk ``j`` is episode ``j`` of every bin. Only the bins still playing are
-    shown to ``policy``, so it gets ``n <= num_bins`` rows.
+    shown to ``policy``, so it gets ``n <= num_bins`` rows. When ``log_every``
+    is positive, progress is printed every ``log_every`` steps and after each
+    chunk.
     """
+    if log_every < 0:
+        raise ValueError(f"log_every must be nonnegative, got {log_every}")
     env = evaluation_env(eval_set, lookahead, selection_window, device)
     fills: list[Float32[Tensor, " num_bins"]] = []
     full_lists: list[Bool[Tensor, " num_bins"]] = []
-    for _ in range(eval_set.episodes_per_bin):
+    for chunk_idx in range(eval_set.episodes_per_bin):
         # Start the next chunk: every bin begins its next episode.
         obs = env.reset()
+        step = 0
 
         # Play until every bin is done. Each step shows the policy only the
         # bins still playing and steps only those.
         while not env.done.all():
+            step += 1
             bins_indices: Int64[Tensor, " n"] = (~env.done).nonzero().flatten()
             actions: Int64[Tensor, " n"] = policy(obs.subset(bins_indices))
             obs, _, _ = env.step(actions, bins_indices)
+            if log_every > 0 and step % log_every == 0:
+                print(
+                    f"  chunk {chunk_idx + 1}/{eval_set.episodes_per_bin} | "
+                    f"step {step} | active {len(bins_indices)}/{eval_set.num_bins}",
+                    flush=True,
+                )
 
         # Every bin is done and still holds its final boxes.
         fills.append(env.fill_ratio.cpu())
         full_lists.append((env.observation.count == eval_set.max_items).cpu())
+        if log_every:
+            print(
+                f"chunk {chunk_idx + 1}/{eval_set.episodes_per_bin} done | "
+                f"fill {fills[-1].mean().item():.4f} | full_list {full_lists[-1].sum().item()}",
+                flush=True,
+            )
     return Evaluation(fill=torch.cat(fills), full_list=torch.cat(full_lists))
